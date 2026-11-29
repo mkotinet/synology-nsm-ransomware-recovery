@@ -1,0 +1,561 @@
+"""Google Drive client powered by rclone OAuth config + Drive REST v3 (Personal & Shared Drives)."""
+
+from __future__ import annotations
+
+import configparser
+import hashlib
+import json
+import os
+import subprocess
+import threading
+import time
+from pathlib import Path
+from typing import Callable
+
+import requests
+
+from app.config import RCLONE_BIN, RCLONE_CONF, get_kst_now_str
+from app.db import Database
+from app.harr import HarrInfo, parse_harr_footer_bytes
+
+
+class RateLimitCooldownError(RuntimeError):
+    """Raised when Google Drive API hits per-minute/daily quota and enters safe cooldown."""
+
+
+class GoogleDriveClient:
+    """Thread-safe Google Drive API + rclone token manager with 65s minute-quota circuit breaker."""
+
+    DRIVE_API = "https://www.googleapis.com/drive/v3"
+    UPLOAD_API = "https://www.googleapis.com/upload/drive/v3/files"
+
+    def __init__(self, db: Database, conf_path: Path | None = None):
+        self.db = db
+        self.conf_path = conf_path or RCLONE_CONF
+        self._lock = threading.Lock()
+        self._last_refresh_ts = 0.0
+        self._last_req_ts = 0.0
+        self._cooldown_until_ts = 0.0
+        self._cooldown_reason = ""
+        self._session = requests.Session()
+        self._session.headers.update({"User-Agent": "rclone/v1.73.2"})
+
+    def get_config_status(self) -> dict:
+        """Inspect rclone.conf safely without returning any secret tokens."""
+        if not self.conf_path.is_file():
+            return {"configured": False, "remotes": [], "has_custom_client_id": False}
+        cp = configparser.ConfigParser()
+        try:
+            cp.read(str(self.conf_path), encoding="utf-8")
+        except Exception as e:
+            return {"configured": False, "error": str(e), "remotes": []}
+
+        drive_remotes = []
+        has_custom_cid = False
+        for sec in cp.sections():
+            if cp[sec].get("type") == "drive":
+                cid = (cp[sec].get("client_id") or "").strip()
+                if cid and not cid.startswith("202264815644"):
+                    has_custom_cid = True
+                drive_remotes.append({
+                    "name": sec,
+                    "team_drive": cp[sec].get("team_drive", ""),
+                    "has_custom_client_id": bool(cid),
+                })
+
+        return {
+            "configured": bool(drive_remotes),
+            "remotes": drive_remotes,
+            "has_custom_client_id": has_custom_cid,
+            "cooldown_remaining_sec": max(0, int(self._cooldown_until_ts - time.time())),
+            "cooldown_reason": self._cooldown_reason if self._cooldown_until_ts > time.time() else "",
+        }
+
+    def update_custom_oauth_client(self, client_id: str, client_secret: str) -> dict:
+        """Update custom Google OAuth client_id & client_secret in rclone.conf for Drive remotes."""
+        cid = client_id.strip()
+        csec = client_secret.strip()
+        if not cid or not csec:
+            raise ValueError("client_id와 client_secret을 모두 입력해야 합니다.")
+        if not self.conf_path.is_file():
+            raise FileNotFoundError(f"rclone 설정 파일을 찾을 수 없습니다: {self.conf_path}")
+
+        with self._lock:
+            cp = configparser.ConfigParser()
+            cp.read(str(self.conf_path), encoding="utf-8")
+            updated = 0
+            for sec in cp.sections():
+                if cp[sec].get("type") == "drive":
+                    cp[sec]["client_id"] = cid
+                    cp[sec]["client_secret"] = csec
+                    updated += 1
+            if updated == 0:
+                raise ValueError("rclone.conf에 Google Drive 리모트가 없습니다.")
+            tmp = Path(str(self.conf_path) + ".tmp")
+            with open(tmp, "w", encoding="utf-8") as f:
+                cp.write(f)
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, self.conf_path)
+            self._last_refresh_ts = 0.0
+        return {"updated_remotes": updated}
+
+    def _get_access_token(self, force_refresh: bool = False) -> str:
+        """Read valid access_token from rclone.conf, invoking rclone refresh if expired."""
+        with self._lock:
+            if not self.conf_path.is_file():
+                raise RuntimeError(f"rclone.conf 없음: {self.conf_path}")
+
+            now = time.time()
+            cp = configparser.ConfigParser()
+            cp.read(str(self.conf_path), encoding="utf-8")
+            sec_name = next((s for s in ("gdrive_personal", "gdrive_shared") if s in cp), None)
+            if not sec_name:
+                sec_name = next((s for s in cp.sections() if cp[s].get("type") == "drive"), None)
+            if not sec_name:
+                raise RuntimeError("rclone.conf에 Google Drive 섹션이 없습니다.")
+
+            need_refresh = force_refresh or (now - self._last_refresh_ts > 2400)
+            if not need_refresh:
+                try:
+                    tok = json.loads(cp[sec_name].get("token", "{}"))
+                    if not tok.get("access_token"):
+                        need_refresh = True
+                except Exception:
+                    need_refresh = True
+
+            if need_refresh:
+                cmd = [RCLONE_BIN, "about", f"{sec_name}:", "--config", str(self.conf_path), "--timeout", "20s"]
+                subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+                cp.read(str(self.conf_path), encoding="utf-8")
+                self._last_refresh_ts = time.time()
+
+            tok_raw = cp[sec_name].get("token", "{}")
+            tok = json.loads(tok_raw)
+            token = tok.get("access_token", "")
+            if not token:
+                raise RuntimeError("Google Drive OAuth access_token을 얻을 수 없습니다.")
+            return token
+
+    def _throttle(self) -> None:
+        settings = self.db.get_settings()
+        tps = max(0.3, float(settings.get("gdrive_tps_limit", 1.2) or 1.2))
+        min_gap = 1.0 / tps
+        now = time.time()
+        if self._cooldown_until_ts > now:
+            wait_s = int(self._cooldown_until_ts - now)
+            raise RateLimitCooldownError(
+                f"Google Drive API 쿼터 보호 대기 중 ({wait_s}초 남음: {self._cooldown_reason})"
+            )
+        elapsed = now - self._last_req_ts
+        if elapsed < min_gap:
+            time.sleep(min_gap - elapsed)
+        self._last_req_ts = time.time()
+
+    def _request(
+        self,
+        method: str,
+        url: str,
+        *,
+        params: dict | None = None,
+        headers: dict | None = None,
+        json_body: dict | None = None,
+        data=None,
+        stream: bool = False,
+        timeout: int = 45,
+        auto_wait_cooldown: bool = False,
+    ) -> requests.Response:
+        """Execute Google API HTTP call with 401 token refresh + 403/429 minute-window circuit breaker."""
+        for attempt in range(4):
+            try:
+                self._throttle()
+            except RateLimitCooldownError:
+                if auto_wait_cooldown:
+                    sleep_s = max(1.0, self._cooldown_until_ts - time.time() + 1.0)
+                    time.sleep(min(sleep_s, 90.0))
+                else:
+                    raise
+
+            token = self._get_access_token(force_refresh=(attempt > 0 and attempt == 1))
+            hdrs = {"Authorization": f"Bearer {token}"}
+            if headers:
+                hdrs.update(headers)
+
+            resp = self._session.request(
+                method,
+                url,
+                params=params,
+                headers=hdrs,
+                json=json_body,
+                data=data,
+                stream=stream,
+                timeout=timeout,
+            )
+
+            if resp.status_code == 401 and attempt == 0:
+                self._get_access_token(force_refresh=True)
+                continue
+
+            if resp.status_code in (403, 429):
+                body_text = resp.text[:400] if not stream else ""
+                is_minute_quota = "Queries" in body_text or "Requests per minute" in body_text or resp.status_code == 429
+                wait_sec = 65 if is_minute_quota else (15 * (2 ** attempt))
+                self._cooldown_until_ts = time.time() + wait_sec
+                self._cooldown_reason = (
+                    "공용 OAuth 분당 요청 한도 초과(65초 쿨다운)" if is_minute_quota else f"Google API {resp.status_code}"
+                )
+                if auto_wait_cooldown and attempt < 2:
+                    time.sleep(wait_sec)
+                    continue
+                raise RateLimitCooldownError(
+                    f"Google API {resp.status_code} 제한 — {wait_sec}초 대기 필요: {body_text[:180]}"
+                )
+
+            resp.raise_for_status()
+            return resp
+        raise RuntimeError("Google Drive API 요청 재시도 한도 초과")
+
+    def get_account_and_drives(self) -> dict:
+        """Fetch logged-in Google Drive user profile, storage quota, and all Shared Drives."""
+        about = self._request(
+            "GET",
+            f"{self.DRIVE_API}/about",
+            params={"fields": "user(displayName,emailAddress),storageQuota"},
+        ).json()
+
+        drives_res = self._request(
+            "GET",
+            f"{self.DRIVE_API}/drives",
+            params={"pageSize": "50", "fields": "drives(id,name)"},
+        ).json()
+
+        shared_drives = drives_res.get("drives", [])
+        return {
+            "user": about.get("user", {}),
+            "quota": about.get("storageQuota", {}),
+            "drives": [
+                {"id": "", "name": f"내 드라이브 ({about.get('user', {}).get('emailAddress', 'plex001')})", "type": "personal"},
+                *[{"id": d["id"], "name": f"공유드라이브: {d['name']}", "type": "shared"} for d in shared_drives],
+            ],
+        }
+
+    def list_folders(self, drive_id: str = "", parent_id: str = "root") -> list[dict]:
+        """List direct child folders inside Personal Drive or a Shared Drive."""
+        pid = parent_id or (drive_id if drive_id else "root")
+        q = f"'{pid}' in parents and mimeType = 'application/vnd.google-apps.folder' and trashed = false"
+        params = {
+            "q": q,
+            "pageSize": "200",
+            "orderBy": "name",
+            "includeItemsFromAllDrives": "true",
+            "supportsAllDrives": "true",
+            "fields": "files(id,name,parents,modifiedTime)",
+        }
+        if drive_id:
+            params["corpora"] = "drive"
+            params["driveId"] = drive_id
+        else:
+            params["corpora"] = "user"
+        res = self._request("GET", f"{self.DRIVE_API}/files", params=params).json()
+        return res.get("files", [])
+
+    def resolve_folder_path(self, folder_id: str, cache_ttl_sec: int = 86400) -> str:
+        """Resolve human-readable folder path using SQLite persistent cache."""
+        if not folder_id:
+            return "/"
+        parts = []
+        cur = folder_id
+        seen = set()
+        now = time.time()
+        while cur and cur not in seen and len(parts) < 10:
+            seen.add(cur)
+            cached = self.db.get_cached_folder(cur)
+            if cached and (now - cached["updated_ts"] < cache_ttl_sec):
+                if cached["full_path"]:
+                    prefix = cached["full_path"].rstrip("/")
+                    return prefix + ("/" + "/".join(reversed(parts)) if parts else "")
+            try:
+                meta = self._request(
+                    "GET",
+                    f"{self.DRIVE_API}/files/{cur}",
+                    params={"supportsAllDrives": "true", "fields": "id,name,parents"},
+                    auto_wait_cooldown=True,
+                ).json()
+            except Exception:
+                parts.append(cur)
+                break
+            name = meta.get("name", cur)
+            parents = meta.get("parents") or []
+            if not parents:
+                # Reached My Drive or Shared Drive root
+                self.db.set_cached_folder(cur, name, "", name, now)
+                parts.append(name)
+                break
+            parts.append(name)
+            pid = parents[0]
+            # Cache leaf increment lazily after full chain resolves
+            cur = pid
+
+        full = "/".join(reversed(parts))
+        if folder_id and parts:
+            self.db.set_cached_folder(folder_id, parts[0], "", full, now)
+        return full
+
+    def peek_harr_footer(self, file_id: str, file_size: int, filename: str) -> HarrInfo:
+        """Use HTTP Range header to inspect ONLY the last 128 bytes of a remote Drive file."""
+        if file_size < 50:
+            return parse_harr_footer_bytes(b"", file_size, filename)
+        start = max(0, file_size - 128)
+        url = f"{self.DRIVE_API}/files/{file_id}"
+        resp = self._request(
+            "GET",
+            url,
+            params={"alt": "media", "supportsAllDrives": "true"},
+            headers={"Range": f"bytes={start}-{file_size - 1}"},
+            auto_wait_cooldown=True,
+        )
+        return parse_harr_footer_bytes(resp.content, file_size, filename)
+
+    def _collect_descendant_folder_ids(self, root_folder_id: str, drive_id: str = "", max_folders: int = 300) -> list[str]:
+        """BFS subfolder discovery when targeting a specific folder subtree cleanly."""
+        queue = [root_folder_id]
+        collected = []
+        while queue and len(collected) < max_folders:
+            cur = queue.pop(0)
+            collected.append(cur)
+            try:
+                children = self.list_folders(drive_id=drive_id, parent_id=cur)
+                for ch in children:
+                    if ch["id"] not in collected:
+                        queue.append(ch["id"])
+            except Exception:
+                continue
+        return collected
+
+    def scan_nsm_files(
+        self,
+        drive_id: str = "",
+        folder_id: str = "",
+        peek_harr: bool = True,
+        max_items: int = 500,
+        progress_cb: Callable[[str], None] | None = None,
+    ) -> list[dict]:
+        """Search Google Drive (.nsm files) in Personal Drive or Shared Drive with safe rate limiting."""
+        nsm_rows: list[dict] = []
+        target_parent_set: set[str] | None = None
+        if folder_id and folder_id != "root" and folder_id != drive_id:
+            target_parent_set = set(self._collect_descendant_folder_ids(folder_id, drive_id=drive_id))
+
+        pt = None
+        while len(nsm_rows) < max_items:
+            params = {
+                "q": "name contains '.nsm' and trashed = false and mimeType != 'application/vnd.google-apps.folder'",
+                "includeItemsFromAllDrives": "true",
+                "supportsAllDrives": "true",
+                "pageSize": "1000",
+                "fields": "nextPageToken,files(id,name,size,mimeType,parents,driveId,modifiedTime)",
+            }
+            if drive_id:
+                params["corpora"] = "drive"
+                params["driveId"] = drive_id
+            else:
+                params["corpora"] = "user"
+            if pt:
+                params["pageToken"] = pt
+
+            res = self._request("GET", f"{self.DRIVE_API}/files", params=params, auto_wait_cooldown=True).json()
+            for f in res.get("files", []):
+                if not f.get("name", "").lower().endswith(".nsm"):
+                    continue
+                if target_parent_set is not None:
+                    f_parents = set(f.get("parents") or [])
+                    if not (f_parents & target_parent_set):
+                        continue
+                nsm_rows.append(f)
+                if len(nsm_rows) >= max_items:
+                    break
+            pt = res.get("nextPageToken")
+            if not pt:
+                break
+
+        if progress_cb:
+            progress_cb(f"Google Drive .nsm 후보 {len(nsm_rows)}개 탐색 완료 — 경로 및 HARR 푸터 분석 중...")
+
+        results = []
+        for idx, f in enumerate(nsm_rows):
+            sz = int(f.get("size", 0) or 0)
+            pid = (f.get("parents") or [""])[0]
+            folder_path = self.resolve_folder_path(pid) if pid else "/"
+            if peek_harr and sz >= 50:
+                try:
+                    harr = self.peek_harr_footer(f["id"], sz, f["name"])
+                except Exception as e:
+                    harr = parse_harr_footer_bytes(b"", sz, f["name"])
+                    harr.recover_reason = f"푸터 조회 실패: {str(e)[:80]}"
+            else:
+                harr = parse_harr_footer_bytes(b"", sz, f["name"])
+
+            results.append({
+                "source_type": "gdrive",
+                "file_id": f["id"],
+                "drive_id": drive_id or f.get("driveId", ""),
+                "parent_id": pid,
+                "folder_path": folder_path,
+                "name": f["name"],
+                "path": f"{folder_path}/{f['name']}".lstrip("/"),
+                "size": sz,
+                "modified_time": f.get("modifiedTime", ""),
+                "harr": harr.to_dict(),
+            })
+            if progress_cb and (idx + 1) % 25 == 0:
+                progress_cb(f"Google Drive 푸터 분석 {idx + 1}/{len(nsm_rows)}...")
+        return results
+
+    def find_sibling_head(self, parent_id: str, drive_id: str, extensions: tuple[str, ...]) -> bytes | None:
+        """Fetch first 512KB of an intact sibling file in the same Google Drive folder via HTTP Range."""
+        if not parent_id:
+            return None
+        q = f"'{parent_id}' in parents and trashed = false and mimeType != 'application/vnd.google-apps.folder'"
+        params = {
+            "q": q,
+            "pageSize": "50",
+            "includeItemsFromAllDrives": "true",
+            "supportsAllDrives": "true",
+            "fields": "files(id,name,size)",
+        }
+        if drive_id:
+            params["corpora"] = "drive"
+            params["driveId"] = drive_id
+        res = self._request("GET", f"{self.DRIVE_API}/files", params=params, auto_wait_cooldown=True).json()
+        for f in res.get("files", []):
+            name_l = f["name"].lower()
+            sz = int(f.get("size", 0) or 0)
+            if any(name_l.endswith(ext) for ext in extensions) and sz > 4096:
+                end_b = min(sz - 1, 524287)
+                resp = self._request(
+                    "GET",
+                    f"{self.DRIVE_API}/files/{f['id']}",
+                    params={"alt": "media", "supportsAllDrives": "true"},
+                    headers={"Range": f"bytes=0-{end_b}"},
+                    auto_wait_cooldown=True,
+                )
+                return resp.content
+        return None
+
+    def download_file(
+        self, file_id: str, dest_path: Path, expected_size: int = 0, progress_cb: Callable[[int, int], None] | None = None
+    ) -> None:
+        """Stream-download file from Google Drive with resume support."""
+        dest_path.parent.mkdir(parents=True, exist_ok=True)
+        existing = dest_path.stat().st_size if dest_path.is_file() else 0
+        if expected_size > 0 and existing == expected_size:
+            return
+
+        headers = {}
+        mode = "wb"
+        if existing > 0 and expected_size > existing:
+            headers["Range"] = f"bytes={existing}-"
+            mode = "ab"
+        else:
+            existing = 0
+
+        resp = self._request(
+            "GET",
+            f"{self.DRIVE_API}/files/{file_id}",
+            params={"alt": "media", "supportsAllDrives": "true"},
+            headers=headers,
+            stream=True,
+            timeout=180,
+            auto_wait_cooldown=True,
+        )
+        downloaded = existing
+        with open(dest_path, mode) as out:
+            for chunk in resp.iter_content(chunk_size=1024 * 1024):
+                if chunk:
+                    out.write(chunk)
+                    downloaded += len(chunk)
+                    if progress_cb:
+                        progress_cb(downloaded, expected_size)
+
+    def upload_recovered_file(self, local_path: Path, target_name: str, parent_id: str) -> dict:
+        """Resumable upload of clean recovered file into the exact Google Drive parent folder, verified via MD5."""
+        file_size = local_path.stat().st_size
+        md5_h = hashlib.md5()
+        with open(local_path, "rb") as f:
+            while True:
+                b = f.read(4 * 1024 * 1024)
+                if not b:
+                    break
+                md5_h.update(b)
+        local_md5 = md5_h.hexdigest()
+
+        meta = {"name": target_name}
+        if parent_id:
+            meta["parents"] = [parent_id]
+
+        init_resp = self._request(
+            "POST",
+            self.UPLOAD_API,
+            params={
+                "uploadType": "resumable",
+                "supportsAllDrives": "true",
+                "fields": "id,name,size,md5Checksum,parents",
+            },
+            headers={"X-Upload-Content-Length": str(file_size)},
+            json_body=meta,
+            auto_wait_cooldown=True,
+        )
+        upload_url = init_resp.headers["Location"]
+
+        chunk_size = 16 * 1024 * 1024  # 16MB aligned (multiple of 256KB)
+        uploaded = 0
+        final_json = None
+        with open(local_path, "rb") as f:
+            while uploaded < file_size:
+                chunk = f.read(chunk_size)
+                end_pos = uploaded + len(chunk) - 1
+                hdrs = {
+                    "Content-Length": str(len(chunk)),
+                    "Content-Range": f"bytes {uploaded}-{end_pos}/{file_size}",
+                }
+                # Resumable chunk PUTs do not require bearer header per Drive spec, though allowed
+                r = self._session.put(upload_url, data=chunk, headers=hdrs, timeout=300)
+                if r.status_code in (200, 201):
+                    final_json = r.json()
+                    uploaded += len(chunk)
+                    break
+                elif r.status_code == 308:
+                    uploaded += len(chunk)
+                else:
+                    r.raise_for_status()
+
+        if not final_json:
+            raise RuntimeError("Google Drive upload finished without file metadata confirmation")
+
+        remote_sz = int(final_json.get("size", 0) or 0)
+        remote_md5 = final_json.get("md5Checksum", "")
+        if remote_sz != file_size:
+            raise RuntimeError(f"Drive upload size mismatch: {remote_sz} != {file_size}")
+        if remote_md5 and remote_md5 != local_md5:
+            raise RuntimeError(f"Drive upload MD5 mismatch: {remote_md5} != {local_md5}")
+        return final_json
+
+    def trash_or_delete_nsm(self, file_id: str, mode: str = "trash") -> None:
+        """Safely trash (default, 30-day undo safety) or permanently delete verified .nsm file on Google Drive."""
+        if mode == "keep":
+            return
+        if mode == "delete":
+            self._request(
+                "DELETE",
+                f"{self.DRIVE_API}/files/{file_id}",
+                params={"supportsAllDrives": "true"},
+                auto_wait_cooldown=True,
+            )
+            return
+        # Default safe mode: move to Trash
+        self._request(
+            "PATCH",
+            f"{self.DRIVE_API}/files/{file_id}",
+            params={"supportsAllDrives": "true"},
+            json_body={"trashed": True},
+            auto_wait_cooldown=True,
+        )

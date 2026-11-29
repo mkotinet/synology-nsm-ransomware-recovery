@@ -1,0 +1,65 @@
+version: "3.8"
+
+services:
+  nsm-recovery-hub:
+    image: python:3.12-slim
+    container_name: nsm-recovery-hub
+    restart: unless-stopped
+    ports:
+      - "8099:8099"
+    environment:
+      - PORT=8099
+      - TZ=Asia/Seoul
+      - PYTHONUNBUFFERED=1
+      - APP_ROOT=/app_src
+      - DATA_DIR=/app/data
+      - NAS_VOLUME1=/nas/volume1
+      - NAS_VOLUME2=/nas/volume2
+      - RCLONE_CONFIG=/config/rclone/rclone.conf
+      - SYNOLOGY_UID=1026
+      - SYNOLOGY_GID=100
+      - ADMIN_PIN=${ADMIN_PIN:-danmin2026}
+    volumes:
+      - /volume1:/nas/volume1:rw
+      - /volume2:/nas/volume2:rw
+      - /volume2/docker/rclone:/config/rclone:rw
+      - /volume2/docker/nsm-recovery-hub/data:/app/data:rw
+    healthcheck:
+      test: ["CMD-SHELL", "python3 -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8099/api/healthz', timeout=3)\""]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+    command:
+      - /bin/bash
+      - -c
+      - |
+        set -e
+        if ! command -v ffmpeg >/dev/null 2>&1 || ! command -v git >/dev/null 2>&1 || ! command -v curl >/dev/null 2>&1 || ! command -v 7z >/dev/null 2>&1; then
+          apt-get update
+          apt-get install -y --no-install-recommends git curl unzip ca-certificates ffmpeg p7zip-full
+          rm -rf /var/lib/apt/lists/*
+        fi
+        if [ ! -x /usr/local/bin/rclone ]; then
+          curl -sSL -o /tmp/rclone.zip https://downloads.rclone.org/rclone-current-linux-amd64.zip
+          unzip -q -o /tmp/rclone.zip -d /tmp/rclone_dl
+          cp /tmp/rclone_dl/rclone-*-linux-amd64/rclone /usr/local/bin/rclone
+          chmod +x /usr/local/bin/rclone
+          rm -rf /tmp/rclone.zip /tmp/rclone_dl
+        fi
+        rm -rf /app_src
+        git clone --depth 1 https://github.com/mkotinet/synology-nsm-ransomware-recovery.git /app_src
+        if [ ! -x /app/data/venv/bin/uvicorn ]; then
+          python3 -m venv /app/data/venv
+        fi
+        /app/data/venv/bin/pip install --no-cache-dir -r /app_src/requirements.txt
+        cd /app_src
+        exec /app/data/venv/bin/uvicorn app.main:app --host 0.0.0.0 --port 8099
+    networks:
+      - default
+      - npm_default
+
+networks:
+  default:
+  npm_default:
+    external: true

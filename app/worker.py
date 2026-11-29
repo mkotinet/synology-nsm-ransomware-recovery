@@ -1,0 +1,618 @@
+"""Background recovery worker, NAS scanner, Google Drive coordinator, and auto-watch scheduler."""
+
+from __future__ import annotations
+
+from collections import Counter
+import json
+import os
+import queue
+import shutil
+import threading
+import time
+import uuid
+from pathlib import Path
+
+from app.config import (
+    DATA_DIR,
+    RANSOM_NOTES_NAMES,
+    SKIP_SYSTEM_DIRS,
+    SYNOLOGY_GID,
+    SYNOLOGY_UID,
+    get_gdrive_staging_dir,
+    get_kst_now_str,
+    get_nas_roots,
+    get_staging_dir_for_nas_target,
+    resolve_nas_path,
+    to_display_nas_path,
+)
+from app.db import Database
+from app.engines import recover_and_verify_file
+from app.gdrive_client import GoogleDriveClient
+from app.harr import HarrInfo, parse_harr_footer_file, resolve_recovered_name
+
+
+class RecoveryWorker:
+    """Thread-backed background execution queue for NAS & Google Drive scans and recovery jobs."""
+
+    def __init__(self, db: Database, gdrive: GoogleDriveClient):
+        self.db = db
+        self.gdrive = gdrive
+        self._q: queue.Queue[dict] = queue.Queue()
+        self._stop = threading.Event()
+        self._log_lock = threading.Lock()
+        self._cancel_jobs: set[str] = set()
+        self._active_job_id: str | None = None
+        self._last_watch_ts = 0.0
+        self.log_path = DATA_DIR / "worker.log"
+        self.log_path.parent.mkdir(parents=True, exist_ok=True)
+        self._thread = threading.Thread(target=self._run_loop, name="NSMRecoveryWorker", daemon=True)
+
+    def start(self) -> None:
+        if not self._thread.is_alive():
+            self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+
+    def log(self, msg: str) -> None:
+        line = f"[{get_kst_now_str()}] {msg}"
+        with self._log_lock:
+            try:
+                if self.log_path.is_file() and self.log_path.stat().st_size > 5 * 1024 * 1024:
+                    bak = Path(str(self.log_path) + ".1")
+                    if bak.exists():
+                        bak.unlink()
+                    self.log_path.replace(bak)
+                with open(self.log_path, "a", encoding="utf-8") as f:
+                    f.write(line + "\n")
+            except Exception:
+                pass
+
+    def read_logs(self, max_lines: int = 120) -> list[str]:
+        if not self.log_path.is_file():
+            return ["[Info] 워커 대기 중 — 스캔 또는 복구 작업을 시작하면 실시간 로그가 표시됩니다."]
+        with self._log_lock:
+            try:
+                size = self.log_path.stat().st_size
+                with open(self.log_path, "rb") as f:
+                    if size > 32768:
+                        f.seek(size - 32768)
+                        raw = f.read()
+                        nl = raw.find(b"\n")
+                        if nl != -1:
+                            raw = raw[nl + 1:]
+                    else:
+                        raw = f.read()
+                lines = [ln.strip() for ln in raw.decode("utf-8", errors="replace").splitlines() if ln.strip()]
+                return lines[-max_lines:]
+            except Exception as e:
+                return [f"[LogError] {e}"]
+
+    def list_nas_directories(self, path_str: str = "") -> dict:
+        """Browse Synology NAS volumes and folders safely."""
+        if not path_str.strip():
+            roots = []
+            for lbl, root_p in get_nas_roots():
+                du = shutil.disk_usage(root_p)
+                dirs = []
+                try:
+                    for ent in sorted(os.scandir(root_p), key=lambda e: e.name.lower()):
+                        if ent.is_dir(follow_symlinks=False) and not ent.name.startswith("@") and not ent.name.startswith("."):
+                            dirs.append({"name": ent.name, "path": f"/{lbl}/{ent.name}"})
+                except Exception:
+                    pass
+                roots.append({
+                    "name": f"/{lbl}",
+                    "path": f"/{lbl}",
+                    "total_gb": round(du.total / (1024 ** 3), 1),
+                    "free_gb": round(du.free / (1024 ** 3), 1),
+                    "used_pct": round((du.used / du.total) * 100, 1) if du.total else 0,
+                    "dirs": dirs,
+                })
+            return {"current": "/", "roots": roots, "dirs": []}
+
+        target = resolve_nas_path(path_str)
+        if not target.is_dir():
+            raise ValueError(f"디렉토리가 존재하지 않습니다: {path_str}")
+        dirs = []
+        nsm_direct = 0
+        try:
+            for ent in sorted(os.scandir(target), key=lambda e: e.name.lower()):
+                if ent.is_dir(follow_symlinks=False):
+                    if ent.name not in SKIP_SYSTEM_DIRS and not ent.name.startswith("@"):
+                        dirs.append({"name": ent.name, "path": to_display_nas_path(Path(ent.path))})
+                elif ent.is_file(follow_symlinks=False) and ent.name.lower().endswith(".nsm"):
+                    nsm_direct += 1
+        except Exception:
+            pass
+        return {"current": to_display_nas_path(target), "dirs": dirs, "direct_nsm_count": nsm_direct}
+
+    def scan_nas_sync(self, target_path: str, decode_harr: bool = True, max_items: int = 3000) -> dict:
+        """Scan a NAS share/folder via os.scandir and inspect HARR footers."""
+        target = resolve_nas_path(target_path)
+        if not target.is_dir():
+            raise ValueError(f"대상 경로가 없습니다: {target_path}")
+
+        scan_id = f"scan_nas_{uuid.uuid4().hex[:10]}"
+        disp_target = to_display_nas_path(target)
+        self.db.create_scan(scan_id, "nas", disp_target)
+        self.log(f"[NAS Scan] 시작: {disp_target}")
+
+        items = []
+        cat_counts: Counter = Counter()
+        ext_counts: Counter = Counter()
+        total_bytes = 0
+        rec_cnt = 0
+        unrec_cnt = 0
+        ransom_notes = 0
+        stack = [target]
+
+        try:
+            while stack and len(items) < max_items:
+                cur = stack.pop()
+                try:
+                    with os.scandir(cur) as it:
+                        entries = sorted(it, key=lambda e: e.name)
+                except OSError:
+                    continue
+
+                for ent in entries:
+                    if ent.is_dir(follow_symlinks=False):
+                        if ent.name not in SKIP_SYSTEM_DIRS and not ent.name.startswith("@"):
+                            stack.append(Path(ent.path))
+                    elif ent.is_file(follow_symlinks=False):
+                        if ent.name in RANSOM_NOTES_NAMES:
+                            ransom_notes += 1
+                        elif ent.name.lower().endswith(".nsm"):
+                            try:
+                                sz = ent.stat().st_size
+                            except OSError:
+                                continue
+                            total_bytes += sz
+                            if decode_harr:
+                                harr = parse_harr_footer_file(ent.path)
+                            else:
+                                harr = HarrInfo(harr_valid=False, file_size=sz)
+                            if harr.recoverable:
+                                rec_cnt += 1
+                            else:
+                                unrec_cnt += 1
+                            cat_counts[harr.category] += 1
+                            ext_counts[harr.orig_ext or "(unknown)"] += 1
+                            items.append({
+                                "source_type": "nas",
+                                "path": to_display_nas_path(Path(ent.path)),
+                                "name": ent.name,
+                                "size": sz,
+                                "harr": harr.to_dict(),
+                            })
+                            if len(items) >= max_items:
+                                break
+
+            summary = {
+                "categories": dict(cat_counts),
+                "top_exts": dict(ext_counts.most_common(20)),
+                "ransom_notes": ransom_notes,
+                "truncated": len(items) >= max_items,
+            }
+            self.db.finish_scan(
+                scan_id, "completed", len(items), total_bytes, rec_cnt, unrec_cnt, summary=summary, items=items
+            )
+            self.log(
+                f"[NAS Scan] 완료: {disp_target} -> 총 {len(items)}개 (.nsm), 복구가능 {rec_cnt}개, 불가 {unrec_cnt}개 ({total_bytes / (1024**3):.2f} GB)"
+            )
+            return self.db.get_scan(scan_id) or {}
+        except Exception as e:
+            self.db.finish_scan(scan_id, "failed", error=str(e))
+            self.log(f"[NAS Scan Error] {disp_target}: {e}")
+            raise
+
+    def enqueue_gdrive_scan(self, drive_id: str = "", folder_id: str = "", folder_name: str = "/", peek_harr: bool = True) -> str:
+        scan_id = f"scan_gd_{uuid.uuid4().hex[:10]}"
+        label = folder_name or ("개인 드라이브 (plex001)" if not drive_id else f"공유드라이브 ({drive_id})")
+        self.db.create_scan(scan_id, "gdrive", label, drive_id=drive_id)
+        self._q.put({
+            "kind": "gdrive_scan",
+            "scan_id": scan_id,
+            "drive_id": drive_id,
+            "folder_id": folder_id,
+            "peek_harr": peek_harr,
+        })
+        return scan_id
+
+    def enqueue_recovery_job(
+        self,
+        source_type: str,
+        target: str,
+        items: list[dict],
+        *,
+        drive_id: str = "",
+        mode: str = "recover_promote",
+        cleanup_mode: str = "delete",
+    ) -> str:
+        job_id = f"job_{source_type}_{uuid.uuid4().hex[:10]}"
+        self.db.create_job(job_id, source_type, target, drive_id, mode, cleanup_mode, total_items=len(items))
+        self._q.put({
+            "kind": "recovery_job",
+            "job_id": job_id,
+            "source_type": source_type,
+            "target": target,
+            "drive_id": drive_id,
+            "items": items,
+            "mode": mode,
+            "cleanup_mode": cleanup_mode,
+        })
+        return job_id
+
+    def cancel_job(self, job_id: str) -> None:
+        self._cancel_jobs.add(job_id)
+        if self._active_job_id != job_id:
+            self.db.update_job(job_id, status="cancelled", finished_kst=get_kst_now_str())
+
+    def get_queue_status(self) -> dict:
+        settings = self.db.get_settings()
+        return {
+            "active_job_id": self._active_job_id,
+            "queued_tasks": self._q.qsize(),
+            "watch_enabled": bool(settings.get("watch_enabled")),
+            "watch_interval_min": int(settings.get("watch_interval_min", 360)),
+            "rate_limit": self.gdrive.get_config_status(),
+            "logs": self.read_logs(80),
+        }
+
+    def _run_loop(self) -> None:
+        while not self._stop.is_set():
+            try:
+                task = self._q.get(timeout=2.0)
+            except queue.Empty:
+                self._maybe_run_auto_watch()
+                continue
+
+            try:
+                kind = task.get("kind")
+                if kind == "gdrive_scan":
+                    self._exec_gdrive_scan(task)
+                elif kind == "recovery_job":
+                    self._exec_recovery_job(task)
+            except Exception as e:
+                self.log(f"[Worker Fatal Error] {e}")
+            finally:
+                self._q.task_done()
+
+    def _maybe_run_auto_watch(self) -> None:
+        settings = self.db.get_settings()
+        if not settings.get("watch_enabled"):
+            return
+        interval_sec = max(10, int(settings.get("watch_interval_min", 360))) * 60
+        if time.time() - self._last_watch_ts < interval_sec:
+            return
+        self._last_watch_ts = time.time()
+        nas_paths = settings.get("watch_nas_paths") or []
+        if not nas_paths:
+            return
+        self.log(f"[AutoWatch] 예약 감시 실행 ({len(nas_paths)}개 NAS 경로)")
+        for p in nas_paths:
+            try:
+                scan = self.scan_nas_sync(p, decode_harr=True, max_items=1000)
+                rec_items = [it for it in scan.get("items", []) if it.get("harr", {}).get("recoverable")]
+                if rec_items:
+                    self.enqueue_recovery_job(
+                        "nas",
+                        p,
+                        rec_items,
+                        mode="recover_promote" if settings.get("nas_auto_promote", True) else "recover_only",
+                        cleanup_mode=settings.get("nas_cleanup_mode", "delete"),
+                    )
+            except Exception as e:
+                self.log(f"[AutoWatch Error] {p}: {e}")
+
+    def _exec_gdrive_scan(self, task: dict) -> None:
+        scan_id = task["scan_id"]
+        drive_id = task.get("drive_id", "")
+        folder_id = task.get("folder_id", "")
+        peek_harr = bool(task.get("peek_harr", True))
+        self.log(f"[GDrive Scan] 시작: driveId={drive_id or 'personal'} folderId={folder_id or 'root'}")
+        try:
+            items = self.gdrive.scan_nsm_files(
+                drive_id=drive_id,
+                folder_id=folder_id,
+                peek_harr=peek_harr,
+                max_items=500,
+                progress_cb=lambda m: self.log(f"[GDrive Scan] {m}"),
+            )
+            cat_counts: Counter = Counter()
+            ext_counts: Counter = Counter()
+            rec_cnt = unrec_cnt = total_bytes = 0
+            for it in items:
+                h = it.get("harr", {})
+                total_bytes += int(it.get("size", 0) or 0)
+                if h.get("recoverable"):
+                    rec_cnt += 1
+                else:
+                    unrec_cnt += 1
+                cat_counts[h.get("category", "other")] += 1
+                ext_counts[h.get("orig_ext", "(unknown)")] += 1
+
+            summary = {"categories": dict(cat_counts), "top_exts": dict(ext_counts.most_common(20))}
+            self.db.finish_scan(
+                scan_id, "completed", len(items), total_bytes, rec_cnt, unrec_cnt, summary=summary, items=items
+            )
+            self.log(f"[GDrive Scan] 완료: 총 {len(items)}개 (.nsm), 복구가능 {rec_cnt}개, 불가 {unrec_cnt}개")
+        except Exception as e:
+            self.db.finish_scan(scan_id, "failed", error=str(e))
+            self.log(f"[GDrive Scan Error] {e}")
+
+    def _fix_nas_owner(self, path: Path, is_dir: bool = False, mtime: float | None = None) -> None:
+        try:
+            os.chown(path, SYNOLOGY_UID, SYNOLOGY_GID)
+            os.chmod(path, 0o755 if is_dir else 0o644)
+            if not is_dir and mtime is not None:
+                os.utime(path, (mtime, mtime))
+        except Exception:
+            pass
+
+    def _exec_recovery_job(self, task: dict) -> None:
+        job_id = task["job_id"]
+        if job_id in self._cancel_jobs:
+            self.db.update_job(job_id, status="cancelled", finished_kst=get_kst_now_str())
+            return
+
+        self._active_job_id = job_id
+        source_type = task["source_type"]
+        items = task["items"]
+        mode = task["mode"]
+        cleanup_mode = task["cleanup_mode"]
+
+        self.db.update_job(job_id, status="running", started_kst=get_kst_now_str(), total_items=len(items))
+        self.log(f"[Job Start] {job_id} ({source_type}, {len(items)}개, mode={mode}, cleanup={cleanup_mode})")
+
+        ok_cnt = fail_cnt = unrec_cnt = promo_cnt = rec_bytes = processed = 0
+        try:
+            for item in items:
+                if job_id in self._cancel_jobs:
+                    self.db.update_job(job_id, status="cancelled", finished_kst=get_kst_now_str())
+                    self.log(f"[Job Cancelled] {job_id}")
+                    return
+
+                processed += 1
+                if source_type == "nas":
+                    res = self._process_single_nas_item(job_id, item, mode, cleanup_mode)
+                else:
+                    res = self._process_single_gdrive_item(job_id, item, mode, cleanup_mode)
+
+                self.db.add_job_item(job_id, res)
+                st = res["status"]
+                if st == "ok":
+                    ok_cnt += 1
+                    rec_bytes += int(res.get("orig_size", 0) or 0)
+                    if res.get("promoted"):
+                        promo_cnt += 1
+                elif st == "unrecoverable":
+                    unrec_cnt += 1
+                else:
+                    fail_cnt += 1
+
+                self.db.update_job(
+                    job_id,
+                    processed_items=processed,
+                    ok_items=ok_cnt,
+                    fail_items=fail_cnt,
+                    unrecoverable_items=unrec_cnt,
+                    promoted_items=promo_cnt,
+                    recovered_bytes=rec_bytes,
+                    current_file=res.get("orig_name", ""),
+                    current_stage=st,
+                )
+
+            self.db.update_job(
+                job_id,
+                status="completed",
+                finished_kst=get_kst_now_str(),
+                current_stage="done",
+            )
+            self.log(
+                f"[Job Complete] {job_id}: 성공={ok_cnt}, 원본복귀={promo_cnt}, 불가={unrec_cnt}, 실패={fail_cnt} ({rec_bytes/(1024**2):.1f} MB)"
+            )
+        except Exception as e:
+            self.db.update_job(job_id, status="failed", error=str(e)[:400], finished_kst=get_kst_now_str())
+            self.log(f"[Job Failed] {job_id}: {e}")
+        finally:
+            self._active_job_id = None
+
+    def _process_single_nas_item(self, job_id: str, item: dict, mode: str, cleanup_mode: str) -> dict:
+        nsm_disp = item.get("path", "")
+        src_path = resolve_nas_path(nsm_disp)
+        harr = parse_harr_footer_file(src_path) if src_path.is_file() else HarrInfo(False, 0)
+        orig_name, _ = resolve_recovered_name(src_path.name, harr.orig_ext)
+        base_rec = {
+            "source_path": nsm_disp,
+            "orig_name": orig_name,
+            "category": harr.category,
+            "orig_size": harr.orig_size,
+            "enc_len": harr.enc_len,
+            "status": "failed",
+            "promoted": False,
+            "cleaned": False,
+        }
+        if not src_path.is_file():
+            base_rec["error"] = "원본 .nsm 파일을 찾을 수 없습니다."
+            return base_rec
+
+        if not harr.recoverable and not (harr.category == "image"):
+            base_rec["status"] = "unrecoverable"
+            base_rec["error"] = harr.recover_reason
+            return base_rec
+
+        self.db.update_job(job_id, current_file=orig_name, current_stage="recovering_and_verifying")
+        staging_root = get_staging_dir_for_nas_target(src_path)
+        job_stage = staging_root / job_id
+        job_stage.mkdir(parents=True, exist_ok=True)
+        staged_out = job_stage / orig_name
+
+        try:
+            src_mtime = src_path.stat().st_mtime
+            method, verify = recover_and_verify_file(str(src_path), str(staged_out), harr)
+            out_sz = staged_out.stat().st_size
+            if out_sz <= 0:
+                raise RuntimeError("복구 출력 파일 크기가 0바이트입니다.")
+
+            base_rec.update({
+                "status": "ok",
+                "method": method,
+                "verify_detail": verify.get("detail", "Verified OK"),
+                "orig_size": out_sz,
+            })
+
+            if mode == "recover_promote":
+                self.db.update_job(job_id, current_file=orig_name, current_stage="promoting_to_original_folder")
+                final_dest = src_path.parent / orig_name
+                tmp_dest = src_path.parent / f".{orig_name}.recover_tmp"
+                if tmp_dest.exists():
+                    tmp_dest.unlink()
+                try:
+                    # Same volume uses instant atomic os.replace; fallback copy if cross-device
+                    try:
+                        os.replace(staged_out, tmp_dest)
+                    except OSError:
+                        shutil.copy2(staged_out, tmp_dest)
+                    if tmp_dest.stat().st_size != out_sz:
+                        raise RuntimeError("대상 폴더 복사 크기 불일치")
+                    os.replace(tmp_dest, final_dest)
+                    self._fix_nas_owner(final_dest, is_dir=False, mtime=src_mtime)
+                    base_rec["promoted"] = True
+
+                    # Cleanup .nsm ONLY after verified destination exists cleanly
+                    if cleanup_mode == "delete":
+                        src_path.unlink()
+                        base_rec["cleaned"] = True
+                    elif cleanup_mode == "quarantine":
+                        q_root = src_path.parents[len(src_path.parents) - 3] / ".nsm_quarantine" if len(src_path.parents) >= 3 else (staging_root.parent / ".nsm_quarantine")
+                        q_dest = q_root / src_path.name
+                        q_dest.parent.mkdir(parents=True, exist_ok=True)
+                        try:
+                            os.replace(src_path, q_dest)
+                        except OSError:
+                            shutil.move(str(src_path), str(q_dest))
+                        base_rec["cleaned"] = True
+                finally:
+                    if tmp_dest.exists():
+                        tmp_dest.unlink()
+
+            self.log(f"[NAS OK] {orig_name} | {method} | {base_rec['verify_detail']} | promoted={base_rec['promoted']} cleaned={base_rec['cleaned']}")
+            return base_rec
+        except ValueError as ve:
+            # Mathematical unrecoverability (too small, unsupported ext, no HARR)
+            if "Unrecoverable" in str(ve) or "평문" in str(ve) or "HARR" in str(ve) or "No intact sibling" in str(ve):
+                base_rec["status"] = "unrecoverable"
+            else:
+                base_rec["status"] = "failed"
+            base_rec["error"] = str(ve)
+            self.log(f"[NAS Skip/Fail] {src_path.name}: {ve}")
+            return base_rec
+        except Exception as e:
+            base_rec["status"] = "failed"
+            base_rec["error"] = str(e)
+            self.log(f"[NAS Error] {src_path.name}: {e}")
+            return base_rec
+        finally:
+            if staged_out.exists():
+                try:
+                    staged_out.unlink()
+                except OSError:
+                    pass
+            try:
+                if job_stage.exists() and not any(job_stage.iterdir()):
+                    job_stage.rmdir()
+            except OSError:
+                pass
+
+    def _process_single_gdrive_item(self, job_id: str, item: dict, mode: str, cleanup_mode: str) -> dict:
+        file_id = item.get("file_id", "")
+        drive_id = item.get("drive_id", "")
+        parent_id = item.get("parent_id", "")
+        nsm_name = item.get("name", "")
+        src_disp = item.get("path", nsm_name)
+        file_size = int(item.get("size", 0) or 0)
+
+        harr_dict = item.get("harr") or {}
+        if not harr_dict.get("harr_valid") and file_id and file_size >= 50:
+            harr = self.gdrive.peek_harr_footer(file_id, file_size, nsm_name)
+        else:
+            harr = HarrInfo(**harr_dict) if harr_dict else HarrInfo(False, file_size)
+
+        orig_name, _ = resolve_recovered_name(nsm_name, harr.orig_ext)
+        base_rec = {
+            "source_path": src_disp,
+            "file_id": file_id,
+            "parent_id": parent_id,
+            "orig_name": orig_name,
+            "category": harr.category,
+            "orig_size": harr.orig_size,
+            "enc_len": harr.enc_len,
+            "status": "failed",
+            "promoted": False,
+            "cleaned": False,
+        }
+
+        if not file_id:
+            base_rec["error"] = "Google Drive file_id 누락"
+            return base_rec
+
+        if not harr.recoverable:
+            base_rec["status"] = "unrecoverable"
+            base_rec["error"] = harr.recover_reason
+            return base_rec
+
+        stage_dir = get_gdrive_staging_dir() / job_id / file_id
+        stage_dir.mkdir(parents=True, exist_ok=True)
+        local_nsm = stage_dir / nsm_name
+        local_out = stage_dir / orig_name
+
+        try:
+            self.db.update_job(job_id, current_file=orig_name, current_stage="gdrive_downloading")
+            self.gdrive.download_file(file_id, local_nsm, expected_size=file_size)
+
+            sibling_head = None
+            if harr.category == "video":
+                sibling_head = self.gdrive.find_sibling_head(parent_id, drive_id, (".mp4", ".mov", ".m4v"))
+            elif harr.category == "image":
+                sibling_head = self.gdrive.find_sibling_head(parent_id, drive_id, (".jpg", ".jpeg"))
+
+            self.db.update_job(job_id, current_file=orig_name, current_stage="recovering_and_verifying")
+            method, verify = recover_and_verify_file(str(local_nsm), str(local_out), harr, sibling_head_bytes=sibling_head)
+            out_sz = local_out.stat().st_size
+
+            base_rec.update({
+                "status": "ok",
+                "method": method,
+                "verify_detail": verify.get("detail", "Verified OK"),
+                "orig_size": out_sz,
+            })
+
+            if mode == "recover_promote":
+                self.db.update_job(job_id, current_file=orig_name, current_stage="gdrive_uploading_verifying")
+                uploaded = self.gdrive.upload_recovered_file(local_out, orig_name, parent_id)
+                base_rec["promoted"] = True
+                base_rec["verify_detail"] += f" | Drive ID={uploaded.get('id')} MD5={uploaded.get('md5Checksum', 'ok')}"
+
+                if cleanup_mode != "keep":
+                    self.gdrive.trash_or_delete_nsm(file_id, mode=cleanup_mode)
+                    base_rec["cleaned"] = True
+
+            self.log(f"[GDrive OK] {orig_name} | {method} | {base_rec['verify_detail']}")
+            return base_rec
+        except ValueError as ve:
+            base_rec["status"] = "unrecoverable" if "Unrecoverable" in str(ve) or "평문" in str(ve) else "failed"
+            base_rec["error"] = str(ve)
+            self.log(f"[GDrive Skip/Fail] {nsm_name}: {ve}")
+            return base_rec
+        except Exception as e:
+            base_rec["status"] = "failed"
+            base_rec["error"] = str(e)
+            self.log(f"[GDrive Error] {nsm_name}: {e}")
+            return base_rec
+        finally:
+            try:
+                shutil.rmtree(stage_dir, ignore_errors=True)
+            except Exception:
+                pass

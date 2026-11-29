@@ -1,0 +1,493 @@
+<!DOCTYPE html>
+<html lang="ko" data-theme="dark">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <meta name="app-version" content="2.0.0">
+  <meta name="theme-color" content="#0b0f17">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <title>NSM Recovery Hub · 시놀로지 &amp; 구글드라이브 통합 복구</title>
+  <link rel="manifest" href="/manifest.json">
+  <link rel="icon" type="image/png" sizes="192x192" href="/static/icons/icon-192.png">
+  <link rel="apple-touch-icon" sizes="180x180" href="/static/icons/apple-touch-icon.png">
+  <link rel="stylesheet" href="/static/style.css?v=2.0.0">
+</head>
+<body>
+  <!-- 0) 비인가자 정보 노출 원천 차단 인증 게이트웨이 -->
+  <div class="auth-gate-container" id="authGateContainer">
+    <div class="auth-gate-card">
+      <div class="auth-gate-header">
+        <img src="/static/icons/icon-192.png" alt="NSM Recovery Hub" class="auth-gate-logo" width="60" height="60">
+        <h1 class="auth-gate-title">NSM Recovery Hub</h1>
+        <p class="auth-gate-sub">Synology DS1019+ &amp; Google Drive(plex001) 랜섬웨어 자동 복구·검증 콘솔</p>
+        <div class="auth-gate-badge">🛡️ 관리자 전용 격리 게이트웨이 · 제미나이 카본 엔진</div>
+      </div>
+
+      <form class="auth-gate-body" id="formGateLogin">
+        <label class="field">
+          <span>관리자 아이디</span>
+          <input type="text" id="gateLoginUsername" placeholder="mvkotinet" required autocomplete="username">
+        </label>
+        <label class="field">
+          <span>비밀번호 또는 관리자 PIN</span>
+          <input type="password" id="gateLoginPassword" placeholder="비밀번호 입력" required autocomplete="current-password">
+        </label>
+        <div class="auth-hint-box">
+          <span>💡 <code>mvkotinet</code> 대표 계정(weekreport·앱포털 동일 비밀번호)으로 로그인하면 DS1019+ 스토리지 및 <code>plex001</code> 구글 드라이브 제어 권한이 활성화됩니다.</span>
+        </div>
+        <div class="auth-error-msg hidden" id="gateLoginErrorMsg"></div>
+        <button type="submit" class="btn-primary-large" id="btnGateLoginSubmit">
+          <span>인증 및 콘솔 열기 ➔</span>
+        </button>
+      </form>
+
+      <div class="auth-gate-footer">
+        <span>DS1019+ Portainer · Strict CSP</span>
+        <button type="button" class="btn-ghost-sm" id="btnGateTheme">🌗 테마</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Zen 전체화면 종료 플로팅 버튼 -->
+  <button type="button" class="btn-exit-zen hidden" id="btnExitFullscreen">⤢ 전체창 닫기 (ESC)</button>
+
+  <!-- 1) 메인 인증 앱 컨테이너 -->
+  <div class="app-shell hidden" id="appShell">
+    <!-- PWA 원클릭 설치 배너 -->
+    <div class="pwa-banner hidden" id="pwaInstallBanner">
+      <button type="button" class="pwa-banner-main" id="btnPwaInstallBanner">
+        <span>📱 홈 화면에 NSM 복구 허브 앱 추가하기 📥</span>
+      </button>
+      <button type="button" class="pwa-banner-close" id="btnPwaBannerClose" aria-label="닫기">✕</button>
+    </div>
+
+    <!-- 상단 통합 헤더 (접기/펼치기 + 1행 요약바 지원) -->
+    <header class="topbar" id="topbar">
+      <div class="topbar-inner">
+        <div class="topbar-brand-row">
+          <div class="brand-group">
+            <img src="/static/icons/icon-192.png" alt="" class="brand-logo" width="36" height="36">
+            <div>
+              <h1 class="brand-title">NSM Recovery Hub <span class="ver-pill" id="verBadge">v2.0.0</span></h1>
+              <p class="brand-sub" id="kstClock">KST 동기화 중...</p>
+            </div>
+          </div>
+
+          <div class="collapsed-summary hidden" id="collapsedSummary">
+            <span class="summary-chip" id="collapsedSummaryText">대기 중</span>
+            <button type="button" class="btn-chip" id="btnQuickExpand" title="메뉴 펼치기 (Alt+H)">☰ 메뉴 펼치기</button>
+          </div>
+
+          <div class="topbar-actions">
+            <button type="button" class="btn-icon" id="btnRefreshAll" title="실시간 상태 새로고침 (R)">↻ <span class="hide-sm">새로고침</span></button>
+            <button type="button" class="btn-icon" id="btnNotifyPerm" title="작업 완료 알림 켜기">🔔</button>
+            <button type="button" class="btn-icon" id="btnPwaGuide" title="앱 설치 안내">📥</button>
+            <button type="button" class="btn-icon" id="btnThemeToggle" title="테마 전환">🌗</button>
+            <button type="button" class="btn-icon" id="btnFullscreen" title="전체화면 (Alt+F)">⛶</button>
+            <button type="button" class="btn-icon" id="btnToggleTopbar" title="상단바 접기/펼치기 (Alt+H)">▲</button>
+            <button type="button" class="btn-icon btn-danger-ghost" id="btnLogout" title="로그아웃">로그아웃</button>
+          </div>
+        </div>
+
+        <div class="topbar-collapsible" id="topbarCollapsible">
+          <div class="kpi-strip" id="kpiStrip">
+            <div class="kpi-pill">
+              <span class="kpi-label">💾 /volume1 여유</span>
+              <strong class="kpi-val" id="kpiVol1">-</strong>
+            </div>
+            <div class="kpi-pill">
+              <span class="kpi-label">⚡ /volume2 SSD</span>
+              <strong class="kpi-val" id="kpiVol2">-</strong>
+            </div>
+            <div class="kpi-pill">
+              <span class="kpi-label">☁️ Google API 방어</span>
+              <strong class="kpi-val" id="kpiGdriveQuota">-</strong>
+            </div>
+            <div class="kpi-pill">
+              <span class="kpi-label">⚙️ 활성/대기 작업</span>
+              <strong class="kpi-val" id="kpiJobs">-</strong>
+            </div>
+          </div>
+        </div>
+      </div>
+    </header>
+
+    <!-- 알림 / 쿨다운 배너 -->
+    <div class="alert-banner hidden" id="alertBanner"></div>
+
+    <main class="main-stage" id="mainStage">
+      <!-- 실시간 활성 작업 Hero 카드 -->
+      <section class="hero-card" id="activeJobHero">
+        <div class="hero-head">
+          <div class="hero-title">🧬 제미나이 카본 통합 복구 워커</div>
+          <span class="status-badge status-idle" id="activeJobBadge">대기 중</span>
+        </div>
+        <div class="hero-file" id="activeJobTitle">진행 중인 복구 작업이 없습니다</div>
+        <div class="hero-sub" id="activeJobSub">NAS 폴더 또는 Google Drive(plex001)를 스캔하여 복구·검증·원본 이동을 시작하세요.</div>
+        <div class="progress-track">
+          <div class="progress-fill" id="activeJobProgressBar" style="width: 0%"></div>
+        </div>
+        <div class="hero-metrics">
+          <div class="metric-box"><span>처리 진행률</span><strong id="heroPct">0%</strong></div>
+          <div class="metric-box"><span>성공 / 복귀 완료</span><strong id="heroOk">0 / 0</strong></div>
+          <div class="metric-box"><span>실패 / 불가(용량부족)</span><strong id="heroFailUnrec">0 / 0</strong></div>
+          <div class="metric-box"><span>복구 총 용량</span><strong id="heroBytes">0 MB</strong></div>
+        </div>
+      </section>
+
+      <!-- 4대 기능 탭 내비게이션 -->
+      <nav class="main-tabs" role="tablist">
+        <button type="button" class="tab-btn active" data-tab="nasTab" role="tab">🖥️ 시놀로지 NAS 복원</button>
+        <button type="button" class="tab-btn" data-tab="gdriveTab" role="tab">☁️ Google Drive (plex001)</button>
+        <button type="button" class="tab-btn" data-tab="jobsTab" role="tab">⚡ 작업 큐 &amp; 로그</button>
+        <button type="button" class="tab-btn" data-tab="settingsTab" role="tab">⚙️ 정책·자동감시 &amp; 카본 가이드</button>
+      </nav>
+
+      <!-- TAB 1: Synology DS1019+ NAS 복원 -->
+      <section class="tab-pane active" id="nasTab">
+        <div class="panel-grid">
+          <div class="card">
+            <div class="card-head">
+              <h2>📂 DS1019+ 폴더 탐색 및 스캔</h2>
+              <button type="button" class="btn-chip" id="btnNasUp">⬆ 상위 폴더</button>
+            </div>
+            <div class="input-row">
+              <input type="text" id="nasPathInput" value="/volume1/Download" placeholder="/volume1/폴더명">
+              <button type="button" class="btn-primary" id="btnNasScan">🔍 .nsm 스캔</button>
+            </div>
+            <div class="dir-chips" id="nasDirChips"></div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h2>🚀 자동 복원 → 검증 → 원본 이동 실행</h2>
+            </div>
+            <div class="form-row">
+              <label class="field-inline">
+                <span>작업 방식</span>
+                <select id="nasModeSelect">
+                  <option value="recover_promote">복구 + 무결성 검증 + 원본 폴더 원복</option>
+                  <option value="recover_only">스테이징 검증만 (원본 변경 없음)</option>
+                </select>
+              </label>
+              <label class="field-inline">
+                <span>검증 완료 후 .nsm 처리</span>
+                <select id="nasCleanupSelect">
+                  <option value="delete">즉시 영구 삭제 (원본 공간 확보)</option>
+                  <option value="quarantine">안전 격리 (.nsm_quarantine 이동)</option>
+                  <option value="keep">원본 폴더에 .nsm 보존</option>
+                </select>
+              </label>
+            </div>
+            <div class="action-bar">
+              <button type="button" class="btn-success" id="btnNasRecoverAll">⚡ 복구 가능 전체 자동 실행</button>
+              <button type="button" class="btn-secondary" id="btnNasRecoverSelected">☑ 선택 항목만 실행</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head wrap-head">
+            <div>
+              <h2>🔎 NAS 스캔 결과 (HARR 푸터 분석)</h2>
+              <p class="muted-text" id="nasScanSummaryText">스캔을 실행하면 원본 확장자 및 복구 가능 여부가 즉시 표시됩니다.</p>
+            </div>
+            <div class="filter-pills" id="nasCategoryPills">
+              <button type="button" class="pill-btn active" data-cat="all">전체</button>
+              <button type="button" class="pill-btn" data-cat="video">🎬 동영상</button>
+              <button type="button" class="pill-btn" data-cat="audio">🎵 오디오</button>
+              <button type="button" class="pill-btn" data-cat="archive">📦 압축</button>
+              <button type="button" class="pill-btn" data-cat="office">📊 오피스</button>
+              <button type="button" class="pill-btn" data-cat="image">🖼️ 사진</button>
+              <button type="button" class="pill-btn" data-cat="pdf">📄 PDF</button>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th><input type="checkbox" id="chkNasAll" aria-label="전체 선택"></th>
+                  <th>파일 경로 (.nsm)</th>
+                  <th>원본 포맷(HARR)</th>
+                  <th>크기</th>
+                  <th>암호화 범위</th>
+                  <th>복구 가능성 판정</th>
+                </tr>
+              </thead>
+              <tbody id="nasScanTbody">
+                <tr><td colspan="6" class="empty-cell">경로를 선택하고 [.nsm 스캔]을 눌러 주세요.</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 2: Google Drive (plex001) 복원 -->
+      <section class="tab-pane" id="gdriveTab">
+        <div class="panel-grid">
+          <div class="card">
+            <div class="card-head">
+              <h2>☁️ Google Drive(plex001) 대상 선택</h2>
+              <button type="button" class="btn-chip" id="btnGdriveRefreshDrives">↻ 드라이브 새로고침</button>
+            </div>
+            <div class="form-row">
+              <label class="field-inline">
+                <span>드라이브 영역</span>
+                <select id="gdriveDriveSelect">
+                  <option value="">내 드라이브 (plex001@danminlove.com)</option>
+                </select>
+              </label>
+              <label class="field-inline">
+                <span>대상 폴더</span>
+                <input type="text" id="gdriveFolderLabel" value="전체 드라이브 (.nsm 검색)" readonly>
+              </label>
+            </div>
+            <div class="dir-chips" id="gdriveFolderChips"></div>
+            <div class="action-bar">
+              <button type="button" class="btn-primary" id="btnGdriveScan">🔍 Google Drive .nsm 정밀 스캔</button>
+              <button type="button" class="btn-ghost-sm" id="btnGdriveRootReset">🏠 루트로 초기화</button>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h2>🛡️ 원격 다운로드 → 복구 → MD5 검증 업로드</h2>
+            </div>
+            <div class="form-row">
+              <label class="field-inline">
+                <span>업로드 복귀 방식</span>
+                <select id="gdriveModeSelect">
+                  <option value="recover_promote">복구 + 검증 + 동일 드라이브 폴더 업로드</option>
+                  <option value="recover_only">NAS 스테이징 검증만 (드라이브 업로드 안 함)</option>
+                </select>
+              </label>
+              <label class="field-inline">
+                <span>업로드 검증 후 .nsm 처리</span>
+                <select id="gdriveCleanupSelect">
+                  <option value="trash">구글 드라이브 휴지통 이동 (30일 안전 보관)</option>
+                  <option value="delete">즉시 영구 삭제</option>
+                  <option value="keep">원격 폴더에 .nsm 보존</option>
+                </select>
+              </label>
+            </div>
+            <div class="action-bar">
+              <button type="button" class="btn-success" id="btnGdriveRecoverAll">⚡ 복구 가능 전체 원격 복원</button>
+              <button type="button" class="btn-secondary" id="btnGdriveRecoverSelected">☑ 선택 항목만 실행</button>
+            </div>
+            <p class="muted-text" style="margin-top:8px;">※ Google Drive 파일은 HTTP Range(128B) 요청으로 푸터만 먼저 판독해 불필요한 대용량 다운로드를 방지하며, 업로드 완료 시 MD5 체크섬 일치 검증 후에만 휴지통으로 이동합니다.</p>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head wrap-head">
+            <div>
+              <h2>📋 Google Drive 스캔 결과</h2>
+              <p class="muted-text" id="gdriveScanSummaryText">드라이브를 스캔하면 개인/공유 드라이브 내 .nsm 파일 목록이 표시됩니다.</p>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th><input type="checkbox" id="chkGdriveAll" aria-label="전체 선택"></th>
+                  <th>드라이브 경로 (.nsm)</th>
+                  <th>원본 포맷(HARR)</th>
+                  <th>크기</th>
+                  <th>암호화 범위</th>
+                  <th>복구 판정</th>
+                </tr>
+              </thead>
+              <tbody id="gdriveScanTbody">
+                <tr><td colspan="6" class="empty-cell">드라이브 영역 선택 후 [.nsm 정밀 스캔]을 실행하세요.</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 3: 작업 큐 & 실시간 로그 -->
+      <section class="tab-pane" id="jobsTab">
+        <div class="card">
+          <div class="card-head">
+            <h2>⚡ 최근 복구 작업 이력</h2>
+            <button type="button" class="btn-chip" id="btnRefreshJobs">↻ 목록 갱신</button>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>작업 ID</th>
+                  <th>대상</th>
+                  <th>상태</th>
+                  <th>진행 (성공/불가/실패)</th>
+                  <th>원본복귀</th>
+                  <th>시작 시각</th>
+                  <th>조작</th>
+                </tr>
+              </thead>
+              <tbody id="jobsTbody">
+                <tr><td colspan="7" class="empty-cell">작업 이력이 없습니다.</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h2>📟 실시간 워커 로그 (/app/data/worker.log)</h2>
+            <label class="checkbox-inline"><input type="checkbox" id="chkLogAutoScroll" checked> 자동 스크롤</label>
+          </div>
+          <div class="terminal-box" id="workerLogBox">로그 불러오는 중...</div>
+        </div>
+      </section>
+
+      <!-- TAB 4: 정책, 자동 감시 스케줄러, Google OAuth, 카본 가이드 & 감사 로그 -->
+      <section class="tab-pane" id="settingsTab">
+        <div class="panel-grid">
+          <div class="card">
+            <div class="card-head"><h2>⏰ 자동 감시 &amp; 복구 정책 설정</h2></div>
+            <form id="formSettings" class="stack-form">
+              <label class="checkbox-inline">
+                <input type="checkbox" id="setWatchEnabled">
+                <span>주기적 자동 감시 활성화 (지정 NAS 폴더 내 신규 .nsm 감지 시 자동 복원·원복)</span>
+              </label>
+              <label class="field">
+                <span>감시 주기 (분)</span>
+                <input type="number" id="setWatchInterval" min="10" max="10080" value="360">
+              </label>
+              <label class="field">
+                <span>자동 감시 NAS 경로 (쉼표 구분)</span>
+                <input type="text" id="setWatchPaths" placeholder="/volume1/Download, /volume1/homes">
+              </label>
+              <div class="form-row">
+                <label class="field-inline">
+                  <span>Google API 초당 요청 제한 (TPS)</span>
+                  <input type="number" id="setGdriveTps" step="0.1" min="0.3" max="10.0" value="1.2">
+                </label>
+                <label class="field-inline">
+                  <span>기본 NAS .nsm 정리 방식</span>
+                  <select id="setNasCleanup">
+                    <option value="delete">즉시 삭제</option>
+                    <option value="quarantine">격리 보관</option>
+                    <option value="keep">보존</option>
+                  </select>
+                </label>
+              </div>
+              <button type="submit" class="btn-primary">💾 정책 저장</button>
+            </form>
+          </div>
+
+          <div class="card">
+            <div class="card-head"><h2>🔑 Google OAuth 개인 Client ID 연동 (선택)</h2></div>
+            <p class="muted-text" id="oauthStatusText">상태 확인 중...</p>
+            <form id="formOAuth" class="stack-form" style="margin-top: 10px;">
+              <label class="field">
+                <span>Google Cloud Client ID</span>
+                <input type="text" id="oauthClientId" placeholder="xxxx.apps.googleusercontent.com" required>
+              </label>
+              <label class="field">
+                <span>Client Secret</span>
+                <input type="password" id="oauthClientSecret" placeholder="GOCSPX-..." required>
+              </label>
+              <button type="submit" class="btn-secondary">🔐 rclone.conf 개인 Client ID 적용</button>
+            </form>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head"><h2>🧬 제미나이 카본(Gemini Carbon) 5대 포맷 복구 엔진 매트릭스</h2></div>
+          <div class="carbon-grid">
+            <div class="carbon-item"><strong>🎬 동영상 (MP4/MOV/MKV/AVI/TS)</strong><span>Tail-moov IDR 치환, Faststart SEI/형제 avcC 이식, AUD 슬라이싱, EBML 10트랙 리먹싱 + FFmpeg 3지점 실디코딩</span></div>
+            <div class="carbon-item"><strong>🎵 오디오 (MP3/M4A/FLAC/WAV)</strong><span>3연속 MPEG 프레임 리싱크 + ID3v1 보존, RIFF 헤더 재조립 + FFmpeg 전체 디코딩 검증</span></div>
+            <div class="carbon-item"><strong>📦 압축 · 오피스 (ZIP/CBZ/EPUB/DOCX/XLSX/PPTX)</strong><span>EOF Central Directory 카빙 + 파괴된 [Content_Types].xml/mimetype 합성 + ZipFile CRC 전수 검증</span></div>
+            <div class="carbon-item"><strong>🖼️ 사진 (JPG/PNG) &amp; @eaDir</strong><span>형제 JPEG DQT/DHT 테이블 이식 · RST 마커 정렬 또는 Synology @eaDir 1280px 썸네일 구출 + Pillow 픽셀 로드 검증</span></div>
+            <div class="carbon-item"><strong>📄 대용량 PDF (&gt;256KB)</strong><span>생존 간접 객체(obj) 추출 · Catalog/Pages 합성 · xref 테이블 재구축 + pypdf 페이지 검증</span></div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h2>🛡️ 보안 감사 로그 (KST)</h2>
+            <button type="button" class="btn-chip" id="btnRefreshAudit">↻ 새로고침</button>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr><th>일시 (KST)</th><th>액션</th><th>대상</th><th>상태</th><th>IP</th><th>상세</th></tr>
+              </thead>
+              <tbody id="auditTbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- 작업 상세 내역 모달 (Rule 17 Mobile Zero-Cut 90dvh) -->
+  <div class="modal-backdrop hidden" id="modalJobDetail">
+    <div class="modal-sheet">
+      <div class="modal-header">
+        <h3 id="modalJobTitle">작업 상세 결과</h3>
+        <button type="button" class="btn-close-modal" id="btnCloseJobModal">✕</button>
+      </div>
+      <div class="modal-body">
+        <p class="muted-text" id="modalJobSummary"></p>
+        <div class="table-wrap" style="margin-top: 10px;">
+          <table class="data-table">
+            <thead>
+              <tr><th>파일명</th><th>카테고리</th><th>상태</th><th>복구 엔진</th><th>검증 증거</th><th>원복/정리</th></tr>
+            </thead>
+            <tbody id="modalJobItemsTbody"></tbody>
+          </table>
+        </div>
+      </div>
+      <div class="modal-actions">
+        <button type="button" class="btn-primary" id="btnJobModalOk">닫기</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 업데이트 보고창 모달 (Rule 16) -->
+  <div class="modal-backdrop hidden" id="modalWhatsNew">
+    <div class="modal-sheet">
+      <div class="modal-header">
+        <h3>🚀 새로운 업데이트 <span class="ver-pill" id="whatsNewVerBadge">v2.0.0</span></h3>
+        <button type="button" class="btn-close-modal" id="btnCloseWhatsNew">✕</button>
+      </div>
+      <div class="modal-body" id="whatsNewBody"></div>
+      <div class="modal-actions">
+        <button type="button" class="btn-primary" id="btnWhatsNewConfirm">확인하고 계속하기</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- PWA 설치 가이드 모달 (Rule 15) -->
+  <div class="modal-backdrop hidden" id="modalPwaGuide">
+    <div class="modal-sheet">
+      <div class="modal-header">
+        <h3>📱 홈 화면 앱(PWA) 설치 안내</h3>
+        <button type="button" class="btn-close-modal" id="btnClosePwaModal">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="guide-box">
+          <h4>🤖 Android Chrome</h4>
+          <p>상단 [앱 추가하기] 배너 또는 우측 상단 메뉴 ⋮ → [앱 설치]를 누르면 즉시 독립 앱으로 설치됩니다.</p>
+          <h4>🌐 삼성 인터넷</h4>
+          <p>하단 메뉴 ≡ → [현재 페이지 추가] 선택 시 단순 북마크가 아닌 <strong>👉 [앱(App)]</strong>을 선택해야 독립 창으로 동작합니다.</p>
+          <h4>🍎 iPhone / iPad Safari</h4>
+          <p>하단 [공유 ⎋] 버튼 → [홈 화면에 추가 ➕]를 선택해 주세요.</p>
+        </div>
+      </div>
+      <div class="modal-actions">
+        <button type="button" class="btn-secondary hidden" id="btnTriggerNativeInstall">📥 지금 바로 설치</button>
+        <button type="button" class="btn-primary" id="btnPwaModalOk">닫기</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="toast-container" id="toastContainer"></div>
+  <script src="/static/app.js?v=2.0.0"></script>
+</body>
+</html>

@@ -1,0 +1,866 @@
+/* ==========================================================================
+   NSM Recovery Hub v2.0.0 — Strict CSP Frontend Controller
+   ========================================================================== */
+(() => {
+  'use strict';
+
+  let deferredInstallPrompt = null;
+  window.addEventListener('beforeinstallprompt', (e) => {
+    e.preventDefault();
+    deferredInstallPrompt = e;
+    const dismissed = localStorage.getItem('nsm_pwa_dismissed') === '1';
+    if (!dismissed && !isStandalone()) {
+      document.getElementById('pwaInstallBanner')?.classList.remove('hidden');
+    }
+    document.getElementById('btnTriggerNativeInstall')?.classList.remove('hidden');
+  });
+
+  function isStandalone() {
+    return window.matchMedia('(display-mode: standalone)').matches || window.navigator.standalone === true;
+  }
+
+  function getKstDateString(d = new Date()) {
+    return new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Asia/Seoul',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).format(d);
+  }
+
+  function escapeHtml(s) {
+    return String(s ?? '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
+  function formatBytes(b) {
+    const n = Number(b || 0);
+    if (!n || n <= 0) return '0 B';
+    const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+    const idx = Math.min(units.length - 1, Math.floor(Math.log(n) / Math.log(1024)));
+    return `${(n / Math.pow(1024, idx)).toFixed(idx >= 2 ? 2 : 0)} ${units[idx]}`;
+  }
+
+  const CLIENT_VERSION = document.querySelector('meta[name="app-version"]')?.getAttribute('content') || '2.0.0';
+  const $ = (id) => document.getElementById(id);
+
+  const state = {
+    token: localStorage.getItem('nsm_auth_token') || '',
+    theme: localStorage.getItem('nsm_theme') || 'dark',
+    topbarCollapsed: localStorage.getItem('nsm_topbar_collapsed') === '1',
+    isFullscreen: false,
+    pollTimer: null,
+    lastKstDate: getKstDateString(),
+    nasScan: null,
+    nasFilterCat: 'all',
+    gdriveScan: null,
+    gdrivePendingScanId: null,
+    gdriveFolderId: 'root',
+    gdriveFolderLabel: '전체 드라이브 (.nsm 검색)',
+    lastActiveJobId: null,
+    lastActiveJobStatus: null,
+  };
+
+  function showToast(msg, ms = 3000) {
+    const box = $('toastContainer');
+    if (!box) return;
+    const el = document.createElement('div');
+    el.className = 'toast';
+    el.textContent = msg;
+    box.appendChild(el);
+    setTimeout(() => el.remove(), ms);
+  }
+
+  function applyTheme(t) {
+    state.theme = t === 'light' ? 'light' : 'dark';
+    document.documentElement.setAttribute('data-theme', state.theme);
+    localStorage.setItem('nsm_theme', state.theme);
+  }
+
+  function toggleTheme() {
+    applyTheme(state.theme === 'dark' ? 'light' : 'dark');
+  }
+
+  function setTopbarCollapsed(collapsed) {
+    state.topbarCollapsed = !!collapsed;
+    localStorage.setItem('nsm_topbar_collapsed', state.topbarCollapsed ? '1' : '0');
+    $('topbarCollapsible')?.classList.toggle('hidden', state.topbarCollapsed);
+    $('collapsedSummary')?.classList.toggle('hidden', !state.topbarCollapsed);
+    const btn = $('btnToggleTopbar');
+    if (btn) btn.textContent = state.topbarCollapsed ? '▼' : '▲';
+  }
+
+  async function setZenFullscreen(enabled) {
+    state.isFullscreen = !!enabled;
+    document.body.classList.toggle('zen-fullscreen', state.isFullscreen);
+    $('btnExitFullscreen')?.classList.toggle('hidden', !state.isFullscreen);
+    try {
+      if (state.isFullscreen && !document.fullscreenElement && document.documentElement.requestFullscreen) {
+        await document.documentElement.requestFullscreen();
+      } else if (!state.isFullscreen && document.fullscreenElement && document.exitFullscreen) {
+        await document.exitFullscreen();
+      }
+    } catch {}
+  }
+
+  async function apiFetch(url, opts = {}) {
+    const headers = { ...(opts.headers || {}) };
+    if (state.token) headers['Authorization'] = `Bearer ${state.token}`;
+    if (opts.body && typeof opts.body === 'object' && !(opts.body instanceof FormData)) {
+      headers['Content-Type'] = 'application/json';
+      opts.body = JSON.stringify(opts.body);
+    }
+    const res = await fetch(url, { ...opts, headers });
+    if (res.status === 401 && !url.includes('/api/auth/login')) {
+      // Clear token ONLY on explicit 401
+      clearSessionAndShowGate('인증 세션이 만료되었습니다. 다시 로그인해 주세요.');
+      throw new Error('401 Unauthorized');
+    }
+    const ct = res.headers.get('content-type') || '';
+    const data = ct.includes('application/json') ? await res.json() : await res.text();
+    if (!res.ok) {
+      throw new Error((data && data.detail) || (data && data.error) || `HTTP ${res.status}`);
+    }
+    return data;
+  }
+
+  function clearSessionAndShowGate(msg = '') {
+    state.token = '';
+    localStorage.removeItem('nsm_auth_token');
+    stopPolling();
+    $('appShell')?.classList.add('hidden');
+    $('authGateContainer')?.classList.remove('hidden');
+    if (msg) {
+      const errEl = $('gateLoginErrorMsg');
+      if (errEl) {
+        errEl.textContent = msg;
+        errEl.classList.remove('hidden');
+      }
+    }
+  }
+
+  function showAuthenticatedShell() {
+    $('authGateContainer')?.classList.add('hidden');
+    $('appShell')?.classList.remove('hidden');
+    loadInitialData();
+    startPolling();
+  }
+
+  // --- Rule 16: Live Version Rollover & What's New Modal ---
+  function isNewerVersion(serverVer, clientVer) {
+    const a = String(serverVer || '0').split('.').map((n) => parseInt(n, 10) || 0);
+    const b = String(clientVer || '0').split('.').map((n) => parseInt(n, 10) || 0);
+    for (let i = 0; i < Math.max(a.length, b.length); i++) {
+      if ((a[i] || 0) > (b[i] || 0)) return true;
+      if ((a[i] || 0) < (b[i] || 0)) return false;
+    }
+    return false;
+  }
+
+  async function checkAppVersionUpdate() {
+    try {
+      const res = await fetch(`/api/version?_t=${Date.now()}`, { cache: 'no-store' });
+      if (!res.ok) return;
+      const meta = await res.json();
+      if (meta.version && isNewerVersion(meta.version, CLIENT_VERSION)) {
+        const flagKey = `auto_reload_to_${meta.version}`;
+        const prevTs = Number(sessionStorage.getItem(flagKey) || '0');
+        if (Date.now() - prevTs < 60000) return;
+        sessionStorage.setItem(flagKey, String(Date.now()));
+        showToast(`🚀 새 버전(v${meta.version})이 감지되어 최신 화면으로 업데이트합니다...`);
+        if ('caches' in window) {
+          const keys = await caches.keys();
+          await Promise.all(keys.map((k) => caches.delete(k)));
+        }
+        setTimeout(() => {
+          window.location.replace(`/?_v=${encodeURIComponent(meta.version)}&_t=${Date.now()}`);
+        }, 900);
+        return;
+      }
+      checkWhatsNewPopup(meta);
+    } catch {}
+  }
+
+  function checkWhatsNewPopup(meta) {
+    if (!meta || !meta.version || !state.token) return;
+    const dismissed = localStorage.getItem('nsm_dismissed_update_version');
+    if (dismissed === meta.version) return;
+    setTimeout(() => {
+      $('whatsNewVerBadge').textContent = `v${meta.version}`;
+      const feats = (meta.features || [])
+        .map((f) => `<div style="margin-top:10px;padding:10px;border-radius:10px;background:var(--surface-2);border:1px solid var(--border)"><strong>${escapeHtml(f.icon)} ${escapeHtml(f.title)}</strong><div class="muted-text" style="margin-top:4px">${escapeHtml(f.desc)}</div></div>`)
+        .join('');
+      $('whatsNewBody').innerHTML = `<p><strong>${escapeHtml(meta.title || meta.name)}</strong></p><p class="muted-text" style="margin-top:4px">${escapeHtml(meta.releaseNotes || '')}</p>${feats}`;
+      $('modalWhatsNew')?.classList.remove('hidden');
+    }, 600);
+  }
+
+  // --- Notifications ---
+  function notifyDesktop(title, body) {
+    if (!('Notification' in window) || Notification.permission !== 'granted') return;
+    try {
+      if (navigator.serviceWorker && navigator.serviceWorker.controller) {
+        navigator.serviceWorker.ready.then((reg) => reg.showNotification(title, { body, icon: '/static/icons/icon-192.png' }));
+      } else {
+        new Notification(title, { body, icon: '/static/icons/icon-192.png' });
+      }
+    } catch {}
+  }
+
+  // --- Data & Status Refresh ---
+  async function loadInitialData() {
+    await Promise.allSettled([refreshStatus(), browseNas('/volume1'), loadGdriveDrives(), loadSettingsAndAudit()]);
+  }
+
+  async function refreshStatus() {
+    try {
+      const data = await apiFetch('/api/status');
+      renderStatus(data);
+      if (state.gdrivePendingScanId) {
+        checkPendingGdriveScan();
+      }
+    } catch {}
+  }
+
+  function renderStatus(data) {
+    $('kstClock').textContent = `${data.kst || ''} · DS1019+`;
+    const roots = data.nas_roots || [];
+    const r1 = roots.find((r) => r.name === '/volume1');
+    const r2 = roots.find((r) => r.name === '/volume2');
+    $('kpiVol1').textContent = r1 ? `${r1.free_gb} GB / ${r1.total_gb} GB` : '미연결';
+    $('kpiVol2').textContent = r2 ? `${r2.free_gb} GB / ${r2.total_gb} GB` : '미연결';
+
+    const q = data.queue || {};
+    const rl = q.rate_limit || {};
+    const cd = Number(rl.cooldown_remaining_sec || 0);
+    if (cd > 0) {
+      $('kpiGdriveQuota').textContent = `⏳ 쿨다운 ${cd}초`;
+      const banner = $('alertBanner');
+      banner.textContent = `⚠️ Google API 보호 서킷 브레이커 가동 중 — ${cd}초 후 자동 재개 (${rl.cooldown_reason || ''})`;
+      banner.classList.remove('hidden');
+    } else if (!rl.configured) {
+      $('kpiGdriveQuota').textContent = 'rclone.conf 미확인';
+      $('alertBanner')?.classList.add('hidden');
+    } else {
+      $('kpiGdriveQuota').textContent = rl.has_custom_client_id ? '✅ 개인 OAuth 고속모드' : '🛡️ 공용 안전모드 (1.2 TPS)';
+      $('alertBanner')?.classList.add('hidden');
+    }
+
+    $('kpiJobs').textContent = `${q.active_job_id ? '1 실행 중' : '대기'} · 큐 ${q.queued_tasks || 0}건`;
+
+    // Active Job Hero & Completion Notification
+    const aj = data.active_job;
+    if (aj) {
+      state.lastActiveJobId = aj.id;
+      state.lastActiveJobStatus = aj.status;
+      const total = Math.max(1, Number(aj.total_items || 1));
+      const proc = Number(aj.processed_items || 0);
+      const pct = Math.min(100, Math.round((proc / total) * 100));
+      $('activeJobBadge').className = `status-badge status-${aj.status}`;
+      $('activeJobBadge').textContent = `${aj.status.toUpperCase()} · ${aj.source_type.toUpperCase()}`;
+      $('activeJobTitle').textContent = `${aj.current_file || aj.target} (${proc}/${total})`;
+      $('activeJobSub').textContent = `대상: ${aj.target} | 단계: ${aj.current_stage || '-'} | 방식: ${aj.mode} (${aj.cleanup_mode})`;
+      $('activeJobProgressBar').style.width = `${pct}%`;
+      $('heroPct').textContent = `${pct}%`;
+      $('heroOk').textContent = `${aj.ok_items || 0} / ${aj.promoted_items || 0}`;
+      $('heroFailUnrec').textContent = `${aj.fail_items || 0} / ${aj.unrecoverable_items || 0}`;
+      $('heroBytes').textContent = formatBytes(aj.recovered_bytes || 0);
+      $('collapsedSummaryText').textContent = `⚡ ${aj.current_file || aj.target} (${pct}%)`;
+    } else {
+      if (state.lastActiveJobId && state.lastActiveJobStatus === 'running') {
+        notifyDesktop('NSM 복구 작업 완료', `작업 ${state.lastActiveJobId} 처리가 완료되었습니다.`);
+        showToast('✅ 진행 중이던 복구 작업이 완료되었습니다!');
+      }
+      state.lastActiveJobId = null;
+      state.lastActiveJobStatus = null;
+      const latest = (data.recent_jobs || [])[0];
+      $('activeJobBadge').className = latest ? `status-badge status-${latest.status}` : 'status-badge status-idle';
+      $('activeJobBadge').textContent = latest ? `최근 완료 (${latest.status})` : '대기 중';
+      $('activeJobTitle').textContent = latest ? `최근 작업: ${latest.target}` : '진행 중인 복구 작업이 없습니다';
+      $('activeJobSub').textContent = latest
+        ? `성공 ${latest.ok_items}건 · 원본복귀 ${latest.promoted_items}건 · 불가 ${latest.unrecoverable_items}건 · ${latest.finished_kst || latest.created_kst}`
+        : 'NAS 폴더 또는 Google Drive(plex001)를 스캔하여 복구·검증·원본 이동을 시작하세요.';
+      $('activeJobProgressBar').style.width = latest && latest.status === 'completed' ? '100%' : '0%';
+      $('heroPct').textContent = latest && latest.status === 'completed' ? '100%' : '0%';
+      $('heroOk').textContent = latest ? `${latest.ok_items} / ${latest.promoted_items}` : '0 / 0';
+      $('heroFailUnrec').textContent = latest ? `${latest.fail_items} / ${latest.unrecoverable_items}` : '0 / 0';
+      $('heroBytes').textContent = latest ? formatBytes(latest.recovered_bytes || 0) : '0 MB';
+      $('collapsedSummaryText').textContent = latest ? `대기 중 · 최근 ${latest.ok_items}건 복구` : '대기 중';
+    }
+
+    renderJobsTable(data.recent_jobs || []);
+    const logBox = $('workerLogBox');
+    if (logBox && Array.isArray(q.logs)) {
+      logBox.textContent = q.logs.join('\n');
+      if ($('chkLogAutoScroll')?.checked) logBox.scrollTop = logBox.scrollHeight;
+    }
+
+    // Load latest completed NAS / GDrive scan on initial empty state
+    if (!state.nasScan) {
+      const lastNas = (data.recent_scans || []).find((s) => s.source_type === 'nas' && s.status === 'completed');
+      if (lastNas) loadScanDetail(lastNas.id, 'nas');
+    }
+    if (!state.gdriveScan) {
+      const lastGd = (data.recent_scans || []).find((s) => s.source_type === 'gdrive' && s.status === 'completed');
+      if (lastGd) loadScanDetail(lastGd.id, 'gdrive');
+    }
+  }
+
+  // --- NAS Actions ---
+  async function browseNas(pathStr) {
+    try {
+      const data = await apiFetch(`/api/nas/browse?path=${encodeURIComponent(pathStr || '')}`);
+      const chipsEl = $('nasDirChips');
+      if (!chipsEl) return;
+      let html = '';
+      if (data.roots) {
+        data.roots.forEach((r) => {
+          (r.dirs || []).forEach((d) => {
+            html += `<button type="button" class="dir-chip" data-nas-dir="${escapeHtml(d.path)}">📁 ${escapeHtml(d.path)}</button>`;
+          });
+        });
+      } else {
+        if (data.current) $('nasPathInput').value = data.current;
+        (data.dirs || []).forEach((d) => {
+          html += `<button type="button" class="dir-chip" data-nas-dir="${escapeHtml(d.path)}">📂 ${escapeHtml(d.name)}</button>`;
+        });
+      }
+      chipsEl.innerHTML = html || '<span class="muted-text">하위 폴더 없음</span>';
+    } catch (e) {
+      showToast(`❌ 폴더 탐색 오류: ${e.message}`);
+    }
+  }
+
+  async function scanNas() {
+    const target = $('nasPathInput').value.trim();
+    if (!target) return showToast('스캔할 NAS 경로를 입력하세요.');
+    const btn = $('btnNasScan');
+    btn.disabled = true;
+    btn.textContent = '⏳ 스캔 중...';
+    try {
+      const res = await apiFetch('/api/nas/scan', { method: 'POST', body: { target_path: target, decode_harr: true } });
+      state.nasScan = res.scan;
+      renderNasScanTable();
+      showToast(`🔍 NAS 스캔 완료: .nsm ${res.scan.total_nsm}개 발견`);
+    } catch (e) {
+      showToast(`❌ 스캔 실패: ${e.message}`);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = '🔍 .nsm 스캔';
+    }
+  }
+
+  async function loadScanDetail(scanId, type) {
+    try {
+      const res = await apiFetch(`/api/scans/${encodeURIComponent(scanId)}`);
+      if (type === 'nas') {
+        state.nasScan = res.scan;
+        renderNasScanTable();
+      } else {
+        state.gdriveScan = res.scan;
+        renderGdriveScanTable();
+      }
+    } catch {}
+  }
+
+  function renderNasScanTable() {
+    const sc = state.nasScan;
+    const tbody = $('nasScanTbody');
+    if (!sc || !tbody) return;
+    $('nasScanSummaryText').textContent = `${sc.target} · 총 ${sc.total_nsm}개 (${formatBytes(sc.total_bytes)}) | 복구가능 ${sc.recoverable_cnt}개 · 불가 ${sc.unrecoverable_cnt}개 (${sc.finished_kst || sc.started_kst})`;
+    const items = (sc.items || []).filter((it) => {
+      if (state.nasFilterCat === 'all') return true;
+      return (it.harr?.category || 'other') === state.nasFilterCat;
+    });
+    if (items.length === 0) {
+      tbody.innerHTML = '<tr><td colspan="6" class="empty-cell">해당 조건의 .nsm 파일이 없습니다.</td></tr>';
+      return;
+    }
+    tbody.innerHTML = items.slice(0, 400).map((it) => {
+      const h = it.harr || {};
+      const recBadge = h.recoverable
+        ? `<span class="status-badge status-ok">복구 가능 (${escapeHtml(h.category)})</span>`
+        : `<span class="status-badge status-unrec">불가 · ${escapeHtml(h.recover_reason || '암호화')}</span>`;
+      return `<tr>
+        <td><input type="checkbox" class="chk-nas-item" value="${escapeHtml(it.path)}" ${h.recoverable ? 'checked' : ''}></td>
+        <td class="mono-cell">${escapeHtml(it.path)}</td>
+        <td><code>${escapeHtml(h.orig_ext || '?')}</code> (${escapeHtml(h.category || '-')})</td>
+        <td>${formatBytes(it.size)}</td>
+        <td>${formatBytes(h.enc_len || 0)}</td>
+        <td>${recBadge}</td>
+      </tr>`;
+    }).join('');
+  }
+
+  async function startRecoveryJob(sourceType, onlySelected) {
+    const sc = sourceType === 'nas' ? state.nasScan : state.gdriveScan;
+    if (!sc) return showToast('먼저 스캔을 실행해 주세요.');
+    const mode = $(sourceType === 'nas' ? 'nasModeSelect' : 'gdriveModeSelect').value;
+    const cleanup = $(sourceType === 'nas' ? 'nasCleanupSelect' : 'gdriveCleanupSelect').value;
+
+    let selectedPaths = null;
+    if (onlySelected) {
+      const cls = sourceType === 'nas' ? '.chk-nas-item:checked' : '.chk-gd-item:checked';
+      selectedPaths = Array.from(document.querySelectorAll(cls)).map((el) => el.value);
+      if (selectedPaths.length === 0) return showToast('선택된 파일이 없습니다.');
+    } else if (sourceType === 'nas' && state.nasFilterCat !== 'all') {
+      // Respect active category filter if running 'All visible'
+    }
+
+    try {
+      const res = await apiFetch('/api/recover/start', {
+        method: 'POST',
+        body: {
+          source_type: sourceType,
+          scan_id: sc.id,
+          target: sc.target,
+          drive_id: sc.drive_id || '',
+          mode,
+          cleanup_mode: cleanup,
+          selected_paths: selectedPaths,
+          include_categories: !onlySelected && sourceType === 'nas' && state.nasFilterCat !== 'all' ? [state.nasFilterCat] : null,
+        },
+      });
+      showToast(`🚀 복구 작업 등록 완료 (${res.queued_items}개 파일)`);
+      refreshStatus();
+    } catch (e) {
+      showToast(`❌ 작업 등록 실패: ${e.message}`);
+    }
+  }
+
+  // --- Google Drive (plex001) Actions ---
+  async function loadGdriveDrives() {
+    try {
+      const data = await apiFetch('/api/gdrive/drives');
+      const sel = $('gdriveDriveSelect');
+      if (sel && Array.isArray(data.drives) && data.drives.length > 0) {
+        const prev = sel.value;
+        sel.innerHTML = data.drives.map((d) => `<option value="${escapeHtml(d.id)}">${escapeHtml(d.name)}</option>`).join('');
+        if ([...sel.options].some((o) => o.value === prev)) sel.value = prev;
+      }
+      if (data.ok) {
+        loadGdriveFolders(sel.value, 'root');
+      }
+    } catch {}
+  }
+
+  async function loadGdriveFolders(driveId, parentId) {
+    const chips = $('gdriveFolderChips');
+    if (!chips) return;
+    chips.innerHTML = '<span class="muted-text">폴더 불러오는 중...</span>';
+    try {
+      const data = await apiFetch(`/api/gdrive/folders?drive_id=${encodeURIComponent(driveId || '')}&parent_id=${encodeURIComponent(parentId || 'root')}`);
+      const list = data.folders || [];
+      chips.innerHTML = list.map((f) => `<button type="button" class="dir-chip" data-gd-fid="${escapeHtml(f.id)}" data-gd-fname="${escapeHtml(f.name)}">📂 ${escapeHtml(f.name)}</button>`).join('') || '<span class="muted-text">하위 폴더 없음</span>';
+    } catch (e) {
+      chips.innerHTML = `<span class="muted-text">조회 대기 중 (${escapeHtml(e.message)})</span>`;
+    }
+  }
+
+  async function scanGdrive() {
+    const driveId = $('gdriveDriveSelect').value;
+    const btn = $('btnGdriveScan');
+    btn.disabled = true;
+    btn.textContent = '⏳ 백그라운드 스캔 요청 중...';
+    try {
+      const res = await apiFetch('/api/gdrive/scan', {
+        method: 'POST',
+        body: {
+          drive_id: driveId,
+          folder_id: state.gdriveFolderId === 'root' ? '' : state.gdriveFolderId,
+          folder_name: state.gdriveFolderLabel,
+          peek_harr: true,
+        },
+      });
+      state.gdrivePendingScanId = res.scan_id;
+      showToast('☁️ Google Drive 스캔을 백그라운드에 등록했습니다.');
+      checkPendingGdriveScan();
+    } catch (e) {
+      showToast(`❌ 스캔 요청 실패: ${e.message}`);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = '🔍 Google Drive .nsm 정밀 스캔';
+    }
+  }
+
+  async function checkPendingGdriveScan() {
+    if (!state.gdrivePendingScanId) return;
+    try {
+      const res = await apiFetch(`/api/scans/${encodeURIComponent(state.gdrivePendingScanId)}`);
+      const sc = res.scan;
+      if (sc.status === 'completed') {
+        state.gdrivePendingScanId = null;
+        state.gdriveScan = sc;
+        renderGdriveScanTable();
+        showToast(`✅ Google Drive 스캔 완료: ${sc.total_nsm}개 .nsm 발견`);
+      } else if (sc.status === 'failed') {
+        state.gdrivePendingScanId = null;
+        showToast(`❌ Google Drive 스캔 오류: ${sc.error}`);
+      } else {
+        $('gdriveScanSummaryText').textContent = `⏳ Google Drive 스캔 및 Range HARR 푸터 해독 진행 중... (${sc.started_kst})`;
+      }
+    } catch {}
+  }
+
+  function renderGdriveScanTable() {
+    const sc = state.gdriveScan;
+    const tbody = $('gdriveScanTbody');
+    if (!sc || !tbody) return;
+    $('gdriveScanSummaryText').textContent = `${sc.target} · 총 ${sc.total_nsm}개 (${formatBytes(sc.total_bytes)}) | 복구가능 ${sc.recoverable_cnt}개 · 불가 ${sc.unrecoverable_cnt}개 (${sc.finished_kst || ''})`;
+    const items = sc.items || [];
+    if (items.length === 0) {
+      tbody.innerHTML = '<tr><td colspan="6" class="empty-cell">발견된 .nsm 파일이 없습니다.</td></tr>';
+      return;
+    }
+    tbody.innerHTML = items.slice(0, 400).map((it) => {
+      const h = it.harr || {};
+      const recBadge = h.recoverable
+        ? `<span class="status-badge status-ok">복구 가능 (${escapeHtml(h.category)})</span>`
+        : `<span class="status-badge status-unrec">불가 · ${escapeHtml(h.recover_reason || '암호화')}</span>`;
+      return `<tr>
+        <td><input type="checkbox" class="chk-gd-item" value="${escapeHtml(it.file_id)}" ${h.recoverable ? 'checked' : ''}></td>
+        <td class="mono-cell">${escapeHtml(it.path)}</td>
+        <td><code>${escapeHtml(h.orig_ext || '?')}</code> (${escapeHtml(h.category || '-')})</td>
+        <td>${formatBytes(it.size)}</td>
+        <td>${formatBytes(h.enc_len || 0)}</td>
+        <td>${recBadge}</td>
+      </tr>`;
+    }).join('');
+  }
+
+  // --- Jobs & Modals ---
+  function renderJobsTable(jobs) {
+    const tbody = $('jobsTbody');
+    if (!tbody) return;
+    if (jobs.length === 0) {
+      tbody.innerHTML = '<tr><td colspan="7" class="empty-cell">작업 이력이 없습니다.</td></tr>';
+      return;
+    }
+    tbody.innerHTML = jobs.map((j) => {
+      const canCancel = j.status === 'running' || j.status === 'queued';
+      return `<tr>
+        <td class="mono-cell">${escapeHtml(j.id)}</td>
+        <td class="mono-cell">[${escapeHtml(j.source_type)}] ${escapeHtml(j.target)}</td>
+        <td><span class="status-badge status-${escapeHtml(j.status)}">${escapeHtml(j.status)}</span></td>
+        <td>${j.ok_items} / ${j.unrecoverable_items} / ${j.fail_items} (총 ${j.total_items})</td>
+        <td>${j.promoted_items}건 (${formatBytes(j.recovered_bytes)})</td>
+        <td>${escapeHtml(j.started_kst || j.created_kst)}</td>
+        <td>
+          <button type="button" class="btn-chip" data-job-detail="${escapeHtml(j.id)}">상세</button>
+          ${canCancel ? `<button type="button" class="btn-chip btn-danger-ghost" data-job-cancel="${escapeHtml(j.id)}">중지</button>` : ''}
+        </td>
+      </tr>`;
+    }).join('');
+  }
+
+  async function openJobDetail(jobId) {
+    try {
+      const res = await apiFetch(`/api/jobs/${encodeURIComponent(jobId)}`);
+      const j = res.job;
+      $('modalJobTitle').textContent = `작업 상세: ${j.id}`;
+      $('modalJobSummary').textContent = `대상: ${j.target} | 방식: ${j.mode} (${j.cleanup_mode}) | 성공 ${j.ok_items} · 원본복귀 ${j.promoted_items} · 실패 ${j.fail_items}`;
+      const rows = (j.items || []).map((it) => `<tr>
+        <td class="mono-cell">${escapeHtml(it.orig_name)}</td>
+        <td>${escapeHtml(it.category)}</td>
+        <td><span class="status-badge status-${escapeHtml(it.status)}">${escapeHtml(it.status)}</span></td>
+        <td><code>${escapeHtml(it.method || '-')}</code></td>
+        <td class="muted-text">${escapeHtml(it.verify_detail || it.error || '-')}</td>
+        <td>${it.promoted ? '✅ 원복' : '-'} / ${it.cleaned ? '🗑️ 정리' : '-'}</td>
+      </tr>`).join('');
+      $('modalJobItemsTbody').innerHTML = rows || '<tr><td colspan="6" class="empty-cell">항목 기록 없음</td></tr>';
+      $('modalJobDetail')?.classList.remove('hidden');
+    } catch (e) {
+      showToast(`❌ 상세 조회 실패: ${e.message}`);
+    }
+  }
+
+  // --- Settings & Audit ---
+  async function loadSettingsAndAudit() {
+    try {
+      const [sRes, aRes] = await Promise.all([apiFetch('/api/settings'), apiFetch('/api/audit')]);
+      const s = sRes.settings || {};
+      const gc = sRes.gdrive_config || {};
+      $('setWatchEnabled').checked = !!s.watch_enabled;
+      $('setWatchInterval').value = s.watch_interval_min || 360;
+      $('setWatchPaths').value = (s.watch_nas_paths || []).join(', ');
+      $('setGdriveTps').value = s.gdrive_tps_limit || 1.2;
+      $('setNasCleanup').value = s.nas_cleanup_mode || 'delete';
+      $('oauthStatusText').textContent = gc.has_custom_client_id
+        ? '✅ 개인 Google OAuth Client ID 적용 중 (전용 고속 쿼터)'
+        : '⚠️ 공용 rclone Client ID(202264815644) 사용 중 — 필요 시 개인 OAuth 키를 적용하면 분당 제한 없이 동작합니다.';
+
+      const logs = aRes.logs || [];
+      $('auditTbody').innerHTML = logs.slice(0, 40).map((l) => `<tr>
+        <td>${escapeHtml(l.ts_kst)}</td>
+        <td><code>${escapeHtml(l.action)}</code></td>
+        <td>${escapeHtml(l.target)}</td>
+        <td>${escapeHtml(l.status)}</td>
+        <td>${escapeHtml(l.ip)}</td>
+        <td class="muted-text">${escapeHtml(l.detail)}</td>
+      </tr>`).join('') || '<tr><td colspan="6" class="empty-cell">감사 기록 없음</td></tr>';
+    } catch {}
+  }
+
+  // --- Polling Lifecycle (Rule 5 Mobile Visibility) ---
+  function startPolling() {
+    stopPolling();
+    if (!state.token || document.hidden) return;
+    state.pollTimer = setInterval(() => {
+      const today = getKstDateString();
+      if (today !== state.lastKstDate) {
+        state.lastKstDate = today;
+      }
+      if (!document.hidden && state.token) refreshStatus();
+    }, 6000);
+  }
+
+  function stopPolling() {
+    if (state.pollTimer) {
+      clearInterval(state.pollTimer);
+      state.pollTimer = null;
+    }
+  }
+
+  // --- Event Listeners (Strict CSP: Zero Inline Handlers) ---
+  function bindEvents() {
+    $('btnGateTheme')?.addEventListener('click', toggleTheme);
+    $('btnThemeToggle')?.addEventListener('click', toggleTheme);
+
+    $('formGateLogin')?.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const errEl = $('gateLoginErrorMsg');
+      errEl?.classList.add('hidden');
+      try {
+        const res = await apiFetch('/api/auth/login', {
+          method: 'POST',
+          body: { username: $('gateLoginUsername').value.trim(), password: $('gateLoginPassword').value },
+        });
+        state.token = res.token;
+        localStorage.setItem('nsm_auth_token', res.token);
+        showAuthenticatedShell();
+        checkAppVersionUpdate();
+      } catch (err) {
+        if (errEl) {
+          errEl.textContent = err.message;
+          errEl.classList.remove('hidden');
+        }
+      }
+    });
+
+    $('btnLogout')?.addEventListener('click', async () => {
+      try { await apiFetch('/api/auth/logout', { method: 'POST' }); } catch {}
+      clearSessionAndShowGate();
+    });
+
+    $('btnRefreshAll')?.addEventListener('click', refreshStatus);
+    $('btnRefreshJobs')?.addEventListener('click', refreshStatus);
+    $('btnRefreshAudit')?.addEventListener('click', loadSettingsAndAudit);
+    $('btnToggleTopbar')?.addEventListener('click', () => setTopbarCollapsed(!state.topbarCollapsed));
+    $('btnQuickExpand')?.addEventListener('click', () => setTopbarCollapsed(false));
+    $('btnFullscreen')?.addEventListener('click', () => setZenFullscreen(true));
+    $('btnExitFullscreen')?.addEventListener('click', () => setZenFullscreen(false));
+
+    $('btnNotifyPerm')?.addEventListener('click', async () => {
+      if (!('Notification' in window)) return showToast('이 브라우저는 웹 알림을 지원하지 않습니다.');
+      const p = await Notification.requestPermission();
+      showToast(p === 'granted' ? '🔔 작업 완료 알림이 활성화되었습니다.' : '알림 권한이 거부되었습니다.');
+    });
+
+    $('btnPwaGuide')?.addEventListener('click', () => $('modalPwaGuide')?.classList.remove('hidden'));
+    $('btnClosePwaModal')?.addEventListener('click', () => $('modalPwaGuide')?.classList.add('hidden'));
+    $('btnPwaModalOk')?.addEventListener('click', () => $('modalPwaGuide')?.classList.add('hidden'));
+    $('btnPwaBannerClose')?.addEventListener('click', () => {
+      localStorage.setItem('nsm_pwa_dismissed', '1');
+      $('pwaInstallBanner')?.classList.add('hidden');
+    });
+
+    const triggerInstall = async () => {
+      if (deferredInstallPrompt) {
+        deferredInstallPrompt.prompt();
+        await deferredInstallPrompt.userChoice;
+        deferredInstallPrompt = null;
+        $('pwaInstallBanner')?.classList.add('hidden');
+      } else {
+        $('modalPwaGuide')?.classList.remove('hidden');
+      }
+    };
+    $('btnPwaInstallBanner')?.addEventListener('click', triggerInstall);
+    $('btnTriggerNativeInstall')?.addEventListener('click', triggerInstall);
+
+    $('btnCloseWhatsNew')?.addEventListener('click', () => {
+      localStorage.setItem('nsm_dismissed_update_version', CLIENT_VERSION);
+      $('modalWhatsNew')?.classList.add('hidden');
+    });
+    $('btnWhatsNewConfirm')?.addEventListener('click', () => {
+      localStorage.setItem('nsm_dismissed_update_version', CLIENT_VERSION);
+      $('modalWhatsNew')?.classList.add('hidden');
+    });
+    $('btnCloseJobModal')?.addEventListener('click', () => $('modalJobDetail')?.classList.add('hidden'));
+    $('btnJobModalOk')?.addEventListener('click', () => $('modalJobDetail')?.classList.add('hidden'));
+
+    // Tab Switcher
+    document.querySelectorAll('.tab-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        document.querySelectorAll('.tab-btn').forEach((b) => b.classList.remove('active'));
+        document.querySelectorAll('.tab-pane').forEach((p) => p.classList.remove('active'));
+        btn.classList.add('active');
+        document.getElementById(btn.dataset.tab)?.classList.add('active');
+      });
+    });
+
+    // NAS Browsing & Scanning
+    $('btnNasUp')?.addEventListener('click', () => {
+      const cur = $('nasPathInput').value.trim().replace(/\/+$/, '');
+      const parts = cur.split('/').filter(Boolean);
+      if (parts.length <= 1) browseNas('');
+      else browseNas('/' + parts.slice(0, -1).join('/'));
+    });
+    $('nasDirChips')?.addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-nas-dir]');
+      if (btn) browseNas(btn.dataset.nasDir);
+    });
+    $('btnNasScan')?.addEventListener('click', scanNas);
+    $('nasCategoryPills')?.addEventListener('click', (e) => {
+      const p = e.target.closest('[data-cat]');
+      if (!p) return;
+      document.querySelectorAll('#nasCategoryPills .pill-btn').forEach((b) => b.classList.remove('active'));
+      p.classList.add('active');
+      state.nasFilterCat = p.dataset.cat;
+      renderNasScanTable();
+    });
+    $('chkNasAll')?.addEventListener('change', (e) => {
+      document.querySelectorAll('.chk-nas-item').forEach((c) => { c.checked = e.target.checked; });
+    });
+    $('btnNasRecoverAll')?.addEventListener('click', () => startRecoveryJob('nas', false));
+    $('btnNasRecoverSelected')?.addEventListener('click', () => startRecoveryJob('nas', true));
+
+    // Google Drive Actions
+    $('btnGdriveRefreshDrives')?.addEventListener('click', loadGdriveDrives);
+    $('gdriveDriveSelect')?.addEventListener('change', (e) => {
+      state.gdriveFolderId = 'root';
+      state.gdriveFolderLabel = '전체 드라이브 (.nsm 검색)';
+      $('gdriveFolderLabel').value = state.gdriveFolderLabel;
+      loadGdriveFolders(e.target.value, 'root');
+    });
+    $('gdriveFolderChips')?.addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-gd-fid]');
+      if (!btn) return;
+      state.gdriveFolderId = btn.dataset.gdFid;
+      state.gdriveFolderLabel = btn.dataset.gdFname;
+      $('gdriveFolderLabel').value = `📂 ${btn.dataset.gdFname}`;
+      loadGdriveFolders($('gdriveDriveSelect').value, btn.dataset.gdFid);
+    });
+    $('btnGdriveRootReset')?.addEventListener('click', () => {
+      state.gdriveFolderId = 'root';
+      state.gdriveFolderLabel = '전체 드라이브 (.nsm 검색)';
+      $('gdriveFolderLabel').value = state.gdriveFolderLabel;
+      loadGdriveFolders($('gdriveDriveSelect').value, 'root');
+    });
+    $('btnGdriveScan')?.addEventListener('click', scanGdrive);
+    $('chkGdriveAll')?.addEventListener('change', (e) => {
+      document.querySelectorAll('.chk-gd-item').forEach((c) => { c.checked = e.target.checked; });
+    });
+    $('btnGdriveRecoverAll')?.addEventListener('click', () => startRecoveryJob('gdrive', false));
+    $('btnGdriveRecoverSelected')?.addEventListener('click', () => startRecoveryJob('gdrive', true));
+
+    // Jobs Table Actions
+    $('jobsTbody')?.addEventListener('click', async (e) => {
+      const det = e.target.closest('[data-job-detail]');
+      if (det) return openJobDetail(det.dataset.jobDetail);
+      const can = e.target.closest('[data-job-cancel]');
+      if (can) {
+        await apiFetch(`/api/jobs/${encodeURIComponent(can.dataset.jobCancel)}/cancel`, { method: 'POST' });
+        showToast('⏹️ 작업 중지 요청을 전송했습니다.');
+        refreshStatus();
+      }
+    });
+
+    // Settings & OAuth Forms
+    $('formSettings')?.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      try {
+        const paths = $('setWatchPaths').value.split(',').map((s) => s.trim()).filter(Boolean);
+        await apiFetch('/api/settings', {
+          method: 'PUT',
+          body: {
+            watch_enabled: $('setWatchEnabled').checked,
+            watch_interval_min: Number($('setWatchInterval').value || 360),
+            watch_nas_paths: paths,
+            gdrive_tps_limit: Number($('setGdriveTps').value || 1.2),
+            nas_cleanup_mode: $('setNasCleanup').value,
+          },
+        });
+        showToast('💾 복구 정책 및 자동 감시 설정이 저장되었습니다.');
+        refreshStatus();
+      } catch (err) {
+        showToast(`❌ 저장 실패: ${err.message}`);
+      }
+    });
+
+    $('formOAuth')?.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      try {
+        await apiFetch('/api/settings/gdrive-oauth', {
+          method: 'PUT',
+          body: { client_id: $('oauthClientId').value.trim(), client_secret: $('oauthClientSecret').value.trim() },
+        });
+        $('oauthClientSecret').value = '';
+        showToast('🔐 개인 Google OAuth Client ID가 적용되었습니다.');
+        loadSettingsAndAudit();
+      } catch (err) {
+        showToast(`❌ 적용 실패: ${err.message}`);
+      }
+    });
+
+    // Keyboard Shortcuts (Rule 19)
+    window.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') {
+        document.querySelectorAll('.modal-backdrop').forEach((m) => m.classList.add('hidden'));
+        if (state.isFullscreen) setZenFullscreen(false);
+      } else if (e.altKey && (e.key === 'h' || e.key === 'H')) {
+        e.preventDefault();
+        setTopbarCollapsed(!state.topbarCollapsed);
+      } else if (e.altKey && (e.key === 'f' || e.key === 'F')) {
+        e.preventDefault();
+        setZenFullscreen(!state.isFullscreen);
+      }
+    });
+
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) {
+        stopPolling();
+      } else if (state.token) {
+        checkAppVersionUpdate();
+        refreshStatus();
+        startPolling();
+      }
+    });
+    window.addEventListener('pageshow', () => { if (state.token) refreshStatus(); });
+  }
+
+  async function init() {
+    applyTheme(state.theme);
+    setTopbarCollapsed(state.topbarCollapsed);
+    bindEvents();
+
+    if ('serviceWorker' in navigator) {
+      navigator.serviceWorker.register('/sw.js', { scope: '/' }).catch(() => {});
+    }
+
+    if (state.token) {
+      try {
+        await apiFetch('/api/auth/me');
+        showAuthenticatedShell();
+      } catch {
+        // Explicit 401 handled inside apiFetch; network errors preserve token gracefully
+      }
+    }
+    setTimeout(checkAppVersionUpdate, 1200);
+  }
+
+  document.addEventListener('DOMContentLoaded', init);
+})();
