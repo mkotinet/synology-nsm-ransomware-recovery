@@ -93,6 +93,7 @@ python3 src/verify_video_suite.py /path/to/output_dir
 ---
 
 ## 5. 상세 문서 링크
+* [제미나이 카본 분석 및 조치방안 (Gemini Carbon Forensic Analysis & Action Plan)](./제미나이_카본_분석_및_조치방안.md)
 * [기술레포트 (Forensic Analysis & Technical Report)](./기술레포트.md)
 * [트러블슈팅 노트 (Gotchas & Fixes)](./트러블슈팅.md)
 * [제작히스토리 (Development History & Timeline)](./제작히스토리.md)
