@@ -1,0 +1,401 @@
+{
+  "disk_check": {
+    "src_nsm_cnt": 93,
+    "recovered_video_cnt": 86,
+    "total_gb": 52.28,
+    "total_bytes": 56138926858,
+    "tmp_files": [],
+    "uid_gid_set": [
+      [
+        1026,
+        100
+      ]
+    ],
+    "counts": {
+      "total_nsm": 93,
+      "recovered_ok": 86,
+      "failed": 0,
+      "unrecoverable_pdf": 7
+    },
+    "elapsed_sec": 1014.9,
+    "warns_and_specials": [
+      {
+        "out": "아바타2_물의 길 (Avatar_The Way of Water)/Avatar.The.Way.of.Water.2022.1080p.WEBRip.x264-RARBG.mp4",
+        "method": "tail_moov_clean_trim(ss=10.43s)",
+        "warn_summary": {
+          "mid": "[h264 @ 0x563c15d36980] Invalid NAL unit size (-1546396545 > 7824).\n[h264 @ 0x563c15d36980] missing picture in access unit with size 7828\n[h264 @ 0x563c15d36980] Invalid NAL unit size (110803261 > 239"
+        },
+        "decode": {
+          "start": {
+            "rc": 0,
+            "err": ""
+          },
+          "mid": {
+            "rc": 0,
+            "err": "[h264 @ 0x563c15d36980] Invalid NAL unit size (-1546396545 > 7824).\n[h264 @ 0x563c15d36980] missing picture in access unit with size 7828\n[h264 @ 0x563c15d36980] Invalid NAL unit size (110803261 > 239"
+          },
+          "tail": {
+            "rc": 0,
+            "err": ""
+          }
+        },
+        "streams": [
+          {
+            "index": 0,
+            "codec_name": "h264",
+            "codec_type": "video",
+            "width": 1920,
+            "height": 1036,
+            "r_frame_rate": "2997/125"
+          },
+          {
+            "index": 1,
+            "codec_name": "aac",
+            "codec_type": "audio",
+            "sample_rate": "48000",
+            "channels": 6,
+            "r_frame_rate": "0/0"
+          }
+        ]
+      },
+      {
+        "out": "오성호T/단어 이미징/[유리스마] [유리스마 School] 오성호T와 함께하는 단어 이미징 10월 (3회차) (Oz50ojNmMmo).mp4",
+        "method": "tail_moov_filler_s0",
+        "warn_summary": {
+          "start": "[h264 @ 0x5567ef80f1c0] missing picture in access unit with size 71447\n[h264 @ 0x5567ef80f1c0] no frame!\n[h264 @ 0x5567f05593c0] no frame!\n[vist#0:0/h264 @ 0x5567efb5e880] [dec:h264 @ 0x5567efb63c40] ",
+          "mid": "[h264 @ 0x556571e4d1c0] missing picture in access unit with size 71447\n[h264 @ 0x556571e4d1c0] no frame!",
+          "tail": "[h264 @ 0x56153a4b61c0] missing picture in access unit with size 71447\n[h264 @ 0x56153a4b61c0] no frame!"
+        },
+        "decode": {
+          "start": {
+            "rc": 0,
+            "err": "[h264 @ 0x5567ef80f1c0] missing picture in access unit with size 71447\n[h264 @ 0x5567ef80f1c0] no frame!\n[h264 @ 0x5567f05593c0] no frame!\n[vist#0:0/h264 @ 0x5567efb5e880] [dec:h264 @ 0x5567efb63c40] "
+          },
+          "mid": {
+            "rc": 0,
+            "err": "[h264 @ 0x556571e4d1c0] missing picture in access unit with size 71447\n[h264 @ 0x556571e4d1c0] no frame!"
+          },
+          "tail": {
+            "rc": 0,
+            "err": "[h264 @ 0x56153a4b61c0] missing picture in access unit with size 71447\n[h264 @ 0x56153a4b61c0] no frame!"
+          }
+        },
+        "streams": [
+          {
+            "index": 0,
+            "codec_name": "h264",
+            "codec_type": "video",
+            "width": 1920,
+            "height": 1080,
+            "r_frame_rate": "30/1"
+          },
+          {
+            "index": 1,
+            "codec_name": "aac",
+            "codec_type": "audio",
+            "sample_rate": "44100",
+            "channels": 2,
+            "r_frame_rate": "0/0"
+          }
+        ]
+      },
+      {
+        "out": "오성호T/동사특강/[유리스마] [유리스마 School] 오성호T의 동사특강 (10회차) (SHoYv_dTJyM).mp4",
+        "method": "tail_moov_filler_s0",
+        "warn_summary": {
+          "start": "[h264 @ 0x56143630a040] missing picture in access unit with size 48920\n[h264 @ 0x56143630a040] no frame!\n[h264 @ 0x561436684640] no frame!\n[vist#0:0/h264 @ 0x5614365ec800] [dec:h264 @ 0x561436683940] ",
+          "mid": "[h264 @ 0x55590d037040] missing picture in access unit with size 48920\n[h264 @ 0x55590d037040] no frame!",
+          "tail": "[h264 @ 0x557dec0a3040] missing picture in access unit with size 48920\n[h264 @ 0x557dec0a3040] no frame!"
+        },
+        "decode": {
+          "start": {
+            "rc": 0,
+            "err": "[h264 @ 0x56143630a040] missing picture in access unit with size 48920\n[h264 @ 0x56143630a040] no frame!\n[h264 @ 0x561436684640] no frame!\n[vist#0:0/h264 @ 0x5614365ec800] [dec:h264 @ 0x561436683940] "
+          },
+          "mid": {
+            "rc": 0,
+            "err": "[h264 @ 0x55590d037040] missing picture in access unit with size 48920\n[h264 @ 0x55590d037040] no frame!"
+          },
+          "tail": {
+            "rc": 0,
+            "err": "[h264 @ 0x557dec0a3040] missing picture in access unit with size 48920\n[h264 @ 0x557dec0a3040] no frame!"
+          }
+        },
+        "streams": [
+          {
+            "index": 0,
+            "codec_name": "h264",
+            "codec_type": "video",
+            "width": 1920,
+            "height": 1080,
+            "r_frame_rate": "30/1"
+          },
+          {
+            "index": 1,
+            "codec_name": "aac",
+            "codec_type": "audio",
+            "sample_rate": "44100",
+            "channels": 2,
+            "r_frame_rate": "0/0"
+          }
+        ]
+      },
+      {
+        "out": "오성호T/동사특강/[유리스마] [유리스마 School] 오성호T의 동사특강 (6회차) (Rt29kimzgrw).mp4",
+        "method": "tail_moov_filler_s0",
+        "warn_summary": {
+          "start": "[h264 @ 0x558b7da4c040] missing picture in access unit with size 49941\n[h264 @ 0x558b7da4c040] no frame!\n[h264 @ 0x558b7e79fb40] no frame!\n[vist#0:0/h264 @ 0x558b7dd1abc0] [dec:h264 @ 0x558b7ddb1a80] ",
+          "mid": "[h264 @ 0x559930487040] missing picture in access unit with size 49941\n[h264 @ 0x559930487040] no frame!",
+          "tail": "[h264 @ 0x556e83848040] missing picture in access unit with size 49941\n[h264 @ 0x556e83848040] no frame!"
+        },
+        "decode": {
+          "start": {
+            "rc": 0,
+            "err": "[h264 @ 0x558b7da4c040] missing picture in access unit with size 49941\n[h264 @ 0x558b7da4c040] no frame!\n[h264 @ 0x558b7e79fb40] no frame!\n[vist#0:0/h264 @ 0x558b7dd1abc0] [dec:h264 @ 0x558b7ddb1a80] "
+          },
+          "mid": {
+            "rc": 0,
+            "err": "[h264 @ 0x559930487040] missing picture in access unit with size 49941\n[h264 @ 0x559930487040] no frame!"
+          },
+          "tail": {
+            "rc": 0,
+            "err": "[h264 @ 0x556e83848040] missing picture in access unit with size 49941\n[h264 @ 0x556e83848040] no frame!"
+          }
+        },
+        "streams": [
+          {
+            "index": 0,
+            "codec_name": "h264",
+            "codec_type": "video",
+            "width": 1920,
+            "height": 1080,
+            "r_frame_rate": "30/1"
+          },
+          {
+            "index": 1,
+            "codec_name": "aac",
+            "codec_type": "audio",
+            "sample_rate": "44100",
+            "channels": 2,
+            "r_frame_rate": "0/0"
+          }
+        ]
+      },
+      {
+        "out": "오성호T/동사특강/[유리스마] [유리스마 School] 오성호T의 동사특강 (8회차) (NLHgFj6fpj4).mp4",
+        "method": "tail_moov_filler_s0",
+        "warn_summary": {
+          "start": "[h264 @ 0x557c68b66040] missing picture in access unit with size 48920\n[h264 @ 0x557c68b66040] no frame!\n[h264 @ 0x557c68ec63c0] no frame!\n[vist#0:0/h264 @ 0x557c68e2e580] [dec:h264 @ 0x557c68ec56c0] ",
+          "mid": "[h264 @ 0x55d8ff68d040] missing picture in access unit with size 48920\n[h264 @ 0x55d8ff68d040] no frame!",
+          "tail": "[h264 @ 0x55e7f4721040] missing picture in access unit with size 48920\n[h264 @ 0x55e7f4721040] no frame!"
+        },
+        "decode": {
+          "start": {
+            "rc": 0,
+            "err": "[h264 @ 0x557c68b66040] missing picture in access unit with size 48920\n[h264 @ 0x557c68b66040] no frame!\n[h264 @ 0x557c68ec63c0] no frame!\n[vist#0:0/h264 @ 0x557c68e2e580] [dec:h264 @ 0x557c68ec56c0] "
+          },
+          "mid": {
+            "rc": 0,
+            "err": "[h264 @ 0x55d8ff68d040] missing picture in access unit with size 48920\n[h264 @ 0x55d8ff68d040] no frame!"
+          },
+          "tail": {
+            "rc": 0,
+            "err": "[h264 @ 0x55e7f4721040] missing picture in access unit with size 48920\n[h264 @ 0x55e7f4721040] no frame!"
+          }
+        },
+        "streams": [
+          {
+            "index": 0,
+            "codec_name": "h264",
+            "codec_type": "video",
+            "width": 1920,
+            "height": 1080,
+            "r_frame_rate": "30/1"
+          },
+          {
+            "index": 1,
+            "codec_name": "aac",
+            "codec_type": "audio",
+            "sample_rate": "44100",
+            "channels": 2,
+            "r_frame_rate": "0/0"
+          }
+        ]
+      },
+      {
+        "out": "오성호T/동사특강/[유리스마] [유리스마 School] 오성호T의 동사특강 (9회차) (K425jKA24do).mp4",
+        "method": "tail_moov_filler_s0",
+        "warn_summary": {
+          "start": "[h264 @ 0x5611a3ad8040] missing picture in access unit with size 52985\n[h264 @ 0x5611a3ad8040] no frame!\n[h264 @ 0x5611a3e2f540] no frame!\n[vist#0:0/h264 @ 0x5611a3d97700] [dec:h264 @ 0x5611a3e2e840] ",
+          "mid": "[h264 @ 0x55df10bdb040] missing picture in access unit with size 52985\n[h264 @ 0x55df10bdb040] no frame!",
+          "tail": "[h264 @ 0x55874a3fc040] missing picture in access unit with size 52985\n[h264 @ 0x55874a3fc040] no frame!"
+        },
+        "decode": {
+          "start": {
+            "rc": 0,
+            "err": "[h264 @ 0x5611a3ad8040] missing picture in access unit with size 52985\n[h264 @ 0x5611a3ad8040] no frame!\n[h264 @ 0x5611a3e2f540] no frame!\n[vist#0:0/h264 @ 0x5611a3d97700] [dec:h264 @ 0x5611a3e2e840] "
+          },
+          "mid": {
+            "rc": 0,
+            "err": "[h264 @ 0x55df10bdb040] missing picture in access unit with size 52985\n[h264 @ 0x55df10bdb040] no frame!"
+          },
+          "tail": {
+            "rc": 0,
+            "err": "[h264 @ 0x55874a3fc040] missing picture in access unit with size 52985\n[h264 @ 0x55874a3fc040] no frame!"
+          }
+        },
+        "streams": [
+          {
+            "index": 0,
+            "codec_name": "h264",
+            "codec_type": "video",
+            "width": 1920,
+            "height": 1080,
+            "r_frame_rate": "30/1"
+          },
+          {
+            "index": 1,
+            "codec_name": "aac",
+            "codec_type": "audio",
+            "sample_rate": "44100",
+            "channels": 2,
+            "r_frame_rate": "0/0"
+          }
+        ]
+      },
+      {
+        "out": "오성호T/전치사 특강/[오성호_영어채널] 전치사 on ˝위˝가 아니라 ˝아래˝ -  영어가 쉬워진다 (MaqZ1LlzEoQ).mp4",
+        "method": "tail_moov_filler_s0",
+        "warn_summary": {
+          "start": "[h264 @ 0x55912d8741c0] missing picture in access unit with size 74124\n[h264 @ 0x55912d8741c0] no frame!\n[h264 @ 0x55912d8c7fc0] no frame!\n[vist#0:0/h264 @ 0x55912d875000] [dec:h264 @ 0x55912d8d7e40] ",
+          "mid": "[h264 @ 0x555c978681c0] missing picture in access unit with size 74124\n[h264 @ 0x555c978681c0] no frame!",
+          "tail": "[h264 @ 0x560a14b761c0] missing picture in access unit with size 74124\n[h264 @ 0x560a14b761c0] no frame!"
+        },
+        "decode": {
+          "start": {
+            "rc": 0,
+            "err": "[h264 @ 0x55912d8741c0] missing picture in access unit with size 74124\n[h264 @ 0x55912d8741c0] no frame!\n[h264 @ 0x55912d8c7fc0] no frame!\n[vist#0:0/h264 @ 0x55912d875000] [dec:h264 @ 0x55912d8d7e40] "
+          },
+          "mid": {
+            "rc": 0,
+            "err": "[h264 @ 0x555c978681c0] missing picture in access unit with size 74124\n[h264 @ 0x555c978681c0] no frame!"
+          },
+          "tail": {
+            "rc": 0,
+            "err": "[h264 @ 0x560a14b761c0] missing picture in access unit with size 74124\n[h264 @ 0x560a14b761c0] no frame!"
+          }
+        },
+        "streams": [
+          {
+            "index": 0,
+            "codec_name": "h264",
+            "codec_type": "video",
+            "width": 1920,
+            "height": 1080,
+            "r_frame_rate": "30/1"
+          },
+          {
+            "index": 1,
+            "codec_name": "aac",
+            "codec_type": "audio",
+            "sample_rate": "44100",
+            "channels": 2,
+            "r_frame_rate": "0/0"
+          }
+        ]
+      },
+      {
+        "out": "쥬라기 월드 새로운 시작(2025)/Jurassic World - Rebirth (2025) (1080p BluRay x265 10bit Silence).mkv",
+        "method": "mkv_remuxed_10tracks(kf_cluster_off=7316068)",
+        "warn_summary": {},
+        "decode": {
+          "start": {
+            "rc": 0,
+            "err": ""
+          },
+          "mid": {
+            "rc": 0,
+            "err": ""
+          },
+          "tail": {
+            "rc": 0,
+            "err": ""
+          }
+        },
+        "streams": [
+          {
+            "index": 0,
+            "codec_name": "hevc",
+            "codec_type": "video",
+            "width": 1920,
+            "height": 804,
+            "r_frame_rate": "24000/1001"
+          },
+          {
+            "index": 1,
+            "codec_name": "eac3",
+            "codec_type": "audio",
+            "sample_rate": "48000",
+            "channels": 8,
+            "r_frame_rate": "0/0"
+          },
+          {
+            "index": 2,
+            "codec_name": "ac3",
+            "codec_type": "audio",
+            "sample_rate": "48000",
+            "channels": 2,
+            "r_frame_rate": "0/0"
+          },
+          {
+            "index": 3,
+            "codec_name": "ac3",
+            "codec_type": "audio",
+            "sample_rate": "48000",
+            "channels": 2,
+            "r_frame_rate": "0/0"
+          },
+          {
+            "index": 4,
+            "codec_name": "ac3",
+            "codec_type": "audio",
+            "sample_rate": "48000",
+            "channels": 2,
+            "r_frame_rate": "0/0"
+          },
+          {
+            "index": 5,
+            "codec_name": "hdmv_pgs_subtitle",
+            "codec_type": "subtitle",
+            "r_frame_rate": "0/0"
+          },
+          {
+            "index": 6,
+            "codec_name": "hdmv_pgs_subtitle",
+            "codec_type": "subtitle",
+            "r_frame_rate": "0/0"
+          },
+          {
+            "index": 7,
+            "codec_name": "hdmv_pgs_subtitle",
+            "codec_type": "subtitle",
+            "r_frame_rate": "0/0"
+          },
+          {
+            "index": 8,
+            "codec_name": "hdmv_pgs_subtitle",
+            "codec_type": "subtitle",
+            "r_frame_rate": "0/0"
+          },
+          {
+            "index": 9,
+            "codec_name": "hdmv_pgs_subtitle",
+            "codec_type": "subtitle",
+            "r_frame_rate": "0/0"
+          }
+        ]
+      }
+    ]
+  },
+  "summary_txt": "================================================================\nDS1019+ /volume1/video HARR(.nsm) 비파괴 복구 결과 리포트\n완료 시각(KST): 2026-11-29 20:33:28 UTC+09:00\n총 소요 시간: 1014.9s\n원본 경로(보존): /volume1/video (Read-Only 마운트, 원본 미수정)\n복구 출력 경로: /volume1/cloud/recovered_carved/video (uid=1026, gid=100)\n================================================================\n전체 .nsm 파일 수: 93개\n  - 동영상 복구 및 ffprobe/ffmpeg 검증 완료: 86개 / 86개\n  - 복구 실패: 0개\n  - 복구 불가 (암호화 길이 256KB 미만 소형 PDF): 7개\n\n[복구 완료 동영상 목록 및 검증 결과]\n  - 2025_11_07 20_14.mp4 | 27.14 MB | h264 884x464 | 108.46s | faststart_inband(884x464, fps=24, samples=2603) | decode_err_points=0\n  - VID_20251101_202522_134.mp4 | 38.67 MB | h264 1280x720 | 156.5s | tail_moov_clean_idr(kf=2378) | decode_err_points=0\n  - 마블_기본편(중등)/260303 마블 기본편(중등) 1주차 수업.mp4 | 991.82 MB | h264 1920x1080 | 6798.77s | faststart_known(1920x1080, kfs=2285) | decode_err_points=0\n  - 마블_기본편(중등)/260310(화) 마블 기본편(중등) 2주차 수업.mp4 | 699.94 MB | h264 1920x1080 | 5002.2s | faststart_known(1920x1080, kfs=1685) | decode_err_points=0\n  - 마블_기본편(중등)/260317(화) 마블 기본편(중등) 3주차 수업.mp4 | 687.62 MB | h264 1920x1080 | 4552.33s | faststart_known(1920x1080, kfs=1526) | decode_err_points=0\n  - 마블_기본편(중등)/260324(화) 마블 기본편(중등) 4주차 수업.mp4 | 718.06 MB | h264 1920x1080 | 5129.63s | faststart_known(1920x1080, kfs=1723) | decode_err_points=0\n  - 마블_기본편(중등)/260331(화) 마블 기본편(중등) 5주차 수업.mp4 | 718.45 MB | h264 1920x1080 | 4580.87s | faststart_known(1920x1080, kfs=1540) | decode_err_points=0\n  - 마블_기본편(중등)/260407(화) 마블 기본편(중등) 6주차 수업.mp4 | 647.94 MB | h264 1920x1080 | 4588.73s | faststart_known(1920x1080, kfs=1539) | decode_err_points=0\n  - 아바타2_물의 길 (Avatar_The Way of Water)/Avatar.The.Way.of.Water.2022.1080p.WEBRip.x264-RARBG.mp4 | 3757.63 MB | h264 1920x1036 | 11547.79s | tail_moov_clean_trim(ss=10.43s) | decode_err_points=1\n  - 오성호T/Level Up 중등 수능 기초/[유리스마 School] 오성호T의 Level Up 중등 수능 기초 (1회차).mp4 | 413.11 MB | h264 1920x1080 | 5713.15s | tail_moov_clean_idr(kf=8434) | decode_err_points=0\n  - 오성호T/Level Up 중등 수능 기초/[유리스마 School] 오성호T의 Level Up 중등 수능 기초 (2회차).mp4 | 449.69 MB | h264 1920x1080 | 5733.4s | tail_moov_clean_idr(kf=7841) | decode_err_points=0\n  - 오성호T/Level Up 중등 수능 기초/[유리스마 School] 오성호T의 Level Up 중등 수능 기초 (3회차).mp4 | 432.2 MB | h264 1920x1080 | 5733.52s | tail_moov_clean_idr(kf=1065) | decode_err_points=0\n  - 오성호T/Level Up 중등 수능 기초/[유리스마 School] 오성호T의 Level Up 중등 수능 기초 (4회차).mp4 | 455.45 MB | h264 1920x1080 | 5790.62s | tail_moov_clean_idr(kf=7038) | decode_err_points=0\n  - 오성호T/단어 이미징/[유리스마 School] 오성호T와 함께하는 단어 이미징 10월 (1회차).mp4 | 495.31 MB | h264 1920x1080 | 5779.05s | tail_moov_clean_idr(kf=7411) | decode_err_points=0\n  - 오성호T/단어 이미징/[유리스마 School] 오성호T와 함께하는 단어 이미징 10월 (2회차).mp4 | 414.98 MB | h264 1920x1080 | 5622.85s | tail_moov_clean_idr(kf=6145) | decode_err_points=0\n  - 오성호T/단어 이미징/[유리스마 School] 오성호T와 함께하는 단어 이미징 9월 (1회차).mp4 | 417.24 MB | h264 1920x1080 | 5622.85s | tail_moov_clean_idr(kf=2365) | decode_err_points=0\n  - 오성호T/단어 이미징/[유리스마 School] 오성호T와 함께하는 단어 이미징 9월 (2회차).mp4 | 430.84 MB | h264 1920x1080 | 5855.12s | tail_moov_clean_idr(kf=2312) | decode_err_points=0\n  - 오성호T/단어 이미징/[유리스마 School] 오성호T와 함께하는 단어 이미징 9월 (3회차).mp4 | 415.83 MB | h264 1920x1080 | 5857.49s | tail_moov_clean_idr(kf=2502) | decode_err_points=0\n  - 오성호T/단어 이미징/[유리스마 School] 오성호T와 함께하는 단어 이미징 9월 (4회차).mp4 | 445.98 MB | h264 1920x1080 | 5933.95s | tail_moov_clean_idr(kf=4858) | decode_err_points=0\n  - 오성호T/단어 이미징/[유리스마] [유리스마 School] 오성호T와 함께하는 단어 이미징 (1회차) (T66q_RhVd-w).mp4 | 417.22 MB | h264 1920x1080 | 5379.11s | tail_moov_clean_idr(kf=2852) | decode_err_points=0\n  - 오성호T/단어 이미징/[유리스마] [유리스마 School] 오성호T와 함께하는 단어 이미징 (2회차) (Oiyi0pC74Mg).mp4 | 398.75 MB | h264 1920x1080 | 5450.49s | tail_moov_clean_idr(kf=252) | decode_err_points=0\n  - 오성호T/단어 이미징/[유리스마] [유리스마 School] 오성호T와 함께하는 단어 이미징 (3회차) (PYuiOWEQ2po).mp4 | 378.44 MB | h264 1920x1080 | 5679.42s | tail_moov_clean_idr(kf=441) | decode_err_points=0\n  - 오성호T/단어 이미징/[유리스마] [유리스마 School] 오성호T와 함께하는 단어 이미징 (4회차) (4_LDmztCH3M).mp4 | 409.66 MB | h264 1920x1080 | 5572.39s | tail_moov_clean_idr(kf=3792) | decode_err_points=0\n  - 오성호T/단어 이미징/[유리스마] [유리스마 School] 오성호T와 함께하는 단어 이미징 (5회차) (NYdy6NtubP8).mp4 | 382.07 MB | h264 1920x1080 | 5620.55s | tail_moov_clean_idr(kf=8115) | decode_err_points=0\n  - 오성호T/단어 이미징/[유리스마] [유리스마 School] 오성호T와 함께하는 단어 이미징 (6회차) (D3JhpVsRXWc).mp4 | 458.23 MB | h264 1920x1080 | 5598.03s | tail_moov_clean_idr(kf=7740) | decode_err_points=0\n  - 오성호T/단어 이미징/[유리스마] [유리스마 School] 오성호T와 함께하는 단어 이미징 (7회차) (YXG-Ucr_xGI).mp4 | 429.31 MB | h264 1920x1080 | 5671.73s | tail_moov_clean_idr(kf=3771) | decode_err_points=0\n  - 오성호T/단어 이미징/[유리스마] [유리스마 School] 오성호T와 함께하는 단어 이미징 (8회차) (28s9hutM05I).mp4 | 431.0 MB | h264 1920x1080 | 5755.5s | tail_moov_clean_idr(kf=2506) | decode_err_points=0\n  - 오성호T/단어 이미징/[유리스마] [유리스마 School] 오성호T와 함께하는 단어 이미징 10월 (3회차) (Oz50ojNmMmo).mp4 | 469.88 MB | h264 1920x1080 | 5790.8s | tail_moov_filler_s0 | decode_err_points=3\n  - 오성호T/단어 이미징/[유리스마] [유리스마 School] 오성호T와 함께하는 단어 이미징 10월 (4회차) (TTRnq5xdMrU).mp4 | 390.44 MB | h264 1920x1080 | 5817.3s | tail_moov_clean_idr(kf=1875) | decode_err_points=0\n  - 오성호T/단어 이미징/[유리스마] [유리스마 School] 오성호T와 함께하는 단어 이미징 11월 (1회차) (0V5wXWZU_Ng).mp4 | 459.93 MB | h264 1920x1080 | 5828.97s | tail_moov_clean_idr(kf=3279) | decode_err_points=0\n  - 오성호T/단어 이미징/[유리스마] [유리스마 School] 오성호T와 함께하는 단어 이미징 11월 (2회차) (71xcI7Ka5w8).mp4 | 386.71 MB | h264 1920x1080 | 5887.83s | tail_moov_clean_idr(kf=3236) | decode_err_points=0\n  - 오성호T/단어 이미징/[유리스마] [유리스마 School] 오성호T와 함께하는 단어 이미징 11월 (3회차) (vlpN74B4pB4).mp4 | 558.17 MB | h264 1920x1080 | 5791.43s | tail_moov_clean_idr(kf=8084) | decode_err_points=0\n  - 오성호T/단어 이미징/[유리스마] [유리스마 School] 오성호T와 함께하는 단어 이미징 11월 (4회차) (WBD-3PHFMJA).mp4 | 415.72 MB | h264 1920x1080 | 6081.53s | tail_moov_clean_idr(kf=5022) | decode_err_points=0\n  - 오성호T/단어 이미징/[유리스마] [유리스마 School] 오성호T와 함께하는 단어 이미징 2024.12~2025.02 (10회차) (Y9gXwtMrxEc).mp4 | 510.44 MB | h264 1920x1080 | 6114.3s | tail_moov_clean_idr(kf=8290) | decode_err_points=0\n  - 오성호T/단어 이미징/[유리스마] [유리스마 School] 오성호T와 함께하는 단어 이미징 2024.12~2025.02 (1회차) (7fgNb68S51g).mp4 | 1001.03 MB | h264 1920x1080 | 5729.0s | tail_moov_clean_idr(kf=3038) | decode_err_points=0\n  - 오성호T/단어 이미징/[유리스마] [유리스마 School] 오성호T와 함께하는 단어 이미징 2024.12~2025.02 (2회차) (M2WkXFKkGvM).mp4 | 528.34 MB | h264 1920x1080 | 5781.7s | tail_moov_clean_idr(kf=8632) | decode_err_points=0\n  - 오성호T/단어 이미징/[유리스마] [유리스마 School] 오성호T와 함께하는 단어 이미징 2024.12~2025.02 (3회차) (BcxT0XNI2Rg).mp4 | 488.33 MB | h264 1920x1080 | 5844.63s | tail_moov_clean_idr(kf=1280) | decode_err_points=0\n  - 오성호T/단어 이미징/[유리스마] [유리스마 School] 오성호T와 함께하는 단어 이미징 2024.12~2025.02 (4회차) (GRsab6VLTBY).mp4 | 521.83 MB | h264 1920x1080 | 5740.43s | tail_moov_clean_idr(kf=3397) | decode_err_points=0\n  - 오성호T/단어 이미징/[유리스마] [유리스마 School] 오성호T와 함께하는 단어 이미징 2024.12~2025.02 (5회차) (ketATlLD5bA).mp4 | 463.16 MB | h264 1920x1080 | 5646.63s | tail_moov_clean_idr(kf=7760) | decode_err_points=0\n  - 오성호T/단어 이미징/[유리스마] [유리스마 School] 오성호T와 함께하는 단어 이미징 2024.12~2025.02 (6회차) (VChLAe3C0Ao).mp4 | 470.4 MB | h264 1920x1080 | 6011.33s | tail_moov_clean_idr(kf=7901) | decode_err_points=0\n  - 오성호T/단어 이미징/[유리스마] [유리스마 School] 오성호T와 함께하는 단어 이미징 2024.12~2025.02 (7회차) (coLMZ_2ZzZU).mp4 | 519.25 MB | h264 1920x1080 | 5996.43s | tail_moov_clean_idr(kf=6314) | decode_err_points=0\n  - 오성호T/단어 이미징/[유리스마] [유리스마 School] 오성호T와 함께하는 단어 이미징 2024.12~2025.02 (8회차) (3vJYzYANj-E).mp4 | 550.19 MB | h264 1920x1080 | 5992.37s | tail_moov_clean_idr(kf=1992) | decode_err_points=0\n  - 오성호T/단어 이미징/[유리스마] [유리스마 School] 오성호T와 함께하는 단어 이미징 2024.12~2025.02 (9회차) (0dwOhdphuOE).mp4 | 587.31 MB | h264 1920x1080 | 6319.13s | tail_moov_clean_idr(kf=7175) | decode_err_points=0\n  - 오성호T/동사특강/[유리스마] [유리스마 School] 오성호T의 동사특강 (10회차) (SHoYv_dTJyM).mp4 | 503.58 MB | h264 1920x1080 | 6274.7s | tail_moov_filler_s0 | decode_err_points=3\n  - 오성호T/동사특강/[유리스마] [유리스마 School] 오성호T의 동사특강 (1회차) (ENynjf3GeWo).mp4 | 1010.45 MB | h264 1920x1080 | 5866.83s | tail_moov_clean_idr(kf=566) | decode_err_points=0\n  - 오성호T/동사특강/[유리스마] [유리스마 School] 오성호T의 동사특강 (2회차) (xaqXpm1V_cU).mp4 | 648.08 MB | h264 1920x1080 | 6056.07s | tail_moov_clean_idr(kf=543) | decode_err_points=0\n  - 오성호T/동사특강/[유리스마] [유리스마 School] 오성호T의 동사특강 (3회차) (15oSi4dVhTA).mp4 | 573.66 MB | h264 1920x1080 | 5925.7s | tail_moov_clean_idr(kf=513) | decode_err_points=0\n  - 오성호T/동사특강/[유리스마] [유리스마 School] 오성호T의 동사특강 (4회차) (f18yMXqSXuo).mp4 | 553.67 MB | h264 1920x1080 | 6167.97s | tail_moov_clean_idr(kf=1080) | decode_err_points=0\n  - 오성호T/동사특강/[유리스마] [유리스마 School] 오성호T의 동사특강 (5회차) (Let8XZcgxOs).mp4 | 441.58 MB | h264 1920x1080 | 6031.63s | tail_moov_clean_idr(kf=6470) | decode_err_points=0\n  - 오성호T/동사특강/[유리스마] [유리스마 School] 오성호T의 동사특강 (6회차) (Rt29kimzgrw).mp4 | 444.26 MB | h264 1920x1080 | 6016.67s | tail_moov_filler_s0 | decode_err_points=3\n  - 오성호T/동사특강/[유리스마] [유리스마 School] 오성호T의 동사특강 (7회차) (zN7pGbQxsks).mp4 | 429.87 MB | h264 1920x1080 | 6002.13s | tail_moov_clean_idr(kf=905) | decode_err_points=0\n  - 오성호T/동사특강/[유리스마] [유리스마 School] 오성호T의 동사특강 (8회차) (NLHgFj6fpj4).mp4 | 499.6 MB | h264 1920x1080 | 5933.1s | tail_moov_filler_s0 | decode_err_points=3\n  - 오성호T/동사특강/[유리스마] [유리스마 School] 오성호T의 동사특강 (9회차) (K425jKA24do).mp4 | 526.91 MB | h264 1920x1080 | 5816.77s | tail_moov_filler_s0 | decode_err_points=3\n  - 오성호T/문법특강/[유리스마 School] 오성호T의 문법특강-관사 (1회차).mp4 | 448.4 MB | h264 1920x1080 | 5869.22s | tail_moov_clean_idr(kf=5196) | decode_err_points=0\n  - 오성호T/문법특강/[유리스마 School] 오성호T의 문법특강-관사 (2회차).mp4 | 386.15 MB | h264 1920x1080 | 5750.49s | tail_moov_clean_idr(kf=5954) | decode_err_points=0\n  - 오성호T/문법특강/[유리스마] [유리스마 School] 오성호T의 문법특강-관사 (3회차) (_xaieG1RuAo).mp4 | 409.64 MB | h264 1920x1080 | 5857.03s | tail_moov_clean_idr(kf=7712) | decode_err_points=0\n  - 오성호T/문법특강/[유리스마] [유리스마 School] 오성호T의 문법특강-관사 (4회차) (oNIvXvZ7CcM).mp4 | 324.72 MB | h264 1920x1080 | 5779.83s | tail_moov_clean_idr(kf=5756) | decode_err_points=0\n  - 오성호T/문법특강/[유리스마] [유리스마 School] 오성호T의 문법특강-관사 (5회차) (Fnn8tSggED4).mp4 | 454.64 MB | h264 1920x1080 | 5845.7s | tail_moov_clean_idr(kf=8812) | decode_err_points=0\n  - 오성호T/문법특강/[유리스마] [유리스마 School] 오성호T의 문법특강-관사 (6회차) (d3wW--DsYKQ).mp4 | 404.59 MB | h264 1920x1080 | 5875.13s | tail_moov_clean_idr(kf=4115) | decode_err_points=0\n  - 오성호T/문법특강/[유리스마] [유리스마 School] 오성호T의 문법특강-관사 (7회차) (mk-HNPRHWC8).mp4 | 523.59 MB | h264 1920x1080 | 5605.3s | tail_moov_clean_idr(kf=1462) | decode_err_points=0\n  - 오성호T/문법특강/[유리스마] [유리스마 School] 오성호T의 문법특강-관사 (8회차) (CyxN6MOALZs).mp4 | 632.74 MB | h264 1920x1080 | 6043.17s | tail_moov_clean_idr(kf=6996) | decode_err_points=0\n  - 오성호T/영작특강/[유리스마] [유리스마 School] 오성호T의 영작특강 (1회차) (6d-hN7zTXlQ).mp4 | 620.44 MB | h264 1920x1080 | 5591.9s | tail_moov_clean_idr(kf=1018) | decode_err_points=0\n  - 오성호T/전치사 특강/[오성호_영어채널] 전치사 on ˝위˝가 아니라 ˝아래˝ -  영어가 쉬워진다 (MaqZ1LlzEoQ).mp4 | 106.29 MB | h264 1920x1080 | 482.53s | tail_moov_filler_s0 | decode_err_points=3\n  - 오성호T/전치사 특강/[유리스마] [금요라방] 한국식 문법 끝장내기! 전치사특강 공개방송 - 오성호T (tfQPSEpnyW8).mp4 | 1062.56 MB | h264 1920x1080 | 7878.74s | tail_moov_clean_idr(kf=2001) | decode_err_points=0\n  - 오성호T/전치사 특강/[유리스마] [유리스마 School] 오성호T의 전치사 특강 (1회차) (XMpd5fttZBU).mp4 | 432.03 MB | h264 1920x1080 | 6006.72s | tail_moov_clean_idr(kf=6139) | decode_err_points=0\n  - 오성호T/전치사 특강/[유리스마] [유리스마 School] 오성호T의 전치사 특강 (2회차) (H9ao3jn362M).mp4 | 354.08 MB | h264 1920x1080 | 5463.26s | tail_moov_clean_idr(kf=8797) | decode_err_points=0\n  - 오성호T/전치사 특강/[유리스마] [유리스마 School] 오성호T의 전치사 특강 (3회차) (3u0TwQaOrNc).mp4 | 344.15 MB | h264 1920x1080 | 5864.45s | tail_moov_clean_idr(kf=5773) | decode_err_points=0\n  - 오성호T/전치사 특강/[유리스마] [유리스마 School] 오성호T의 전치사 특강 (4회차) (VXTe6B5JtoY).mp4 | 413.99 MB | h264 1920x1080 | 5605.46s | tail_moov_clean_idr(kf=5023) | decode_err_points=0\n  - 오성호T/전치사 특강/[유리스마] [유리스마 School] 오성호T의 전치사 특강 (5회차) (0s5eyvP7dH0).mp4 | 322.86 MB | h264 1920x1080 | 5762.12s | tail_moov_clean_idr(kf=1024) | decode_err_points=0\n  - 오성호T/전치사 특강/[유리스마] [유리스마 School] 오성호T의 전치사 특강 (6회차) (Qz2k1Qi4a2o).mp4 | 408.48 MB | h264 1920x1080 | 5916.19s | tail_moov_clean_idr(kf=3245) | decode_err_points=0\n  - 오성호T/전치사 특강/[유리스마] [유리스마 School] 오성호T의 전치사 특강 (7회차) (sLTNbIQd3jc).mp4 | 416.85 MB | h264 1920x1080 | 5731.66s | tail_moov_clean_idr(kf=1069) | decode_err_points=0\n  - 오성호T/전치사 특강/[유리스마] [유리스마 School] 오성호T의 전치사 특강 (8회차) (H59cL0B9GY8).mp4 | 404.58 MB | h264 1920x1080 | 5834.53s | tail_moov_clean_idr(kf=6857) | decode_err_points=0\n  - 오성호T/초중등 기초영어/[유리스마] [유리스마 School] 오성호T와 함께하는 초중등 기초영어 (1회차) (691PluHb3vk).mp4 | 669.97 MB | h264 1920x1080 | 5986.03s | tail_moov_clean_idr(kf=5762) | decode_err_points=0\n  - 쥬라기 월드 새로운 시작(2025)/Jurassic World - Rebirth (2025) (1080p BluRay x265 10bit Silence).mkv | 6527.69 MB | hevc 1920x804 | 8009.69s | mkv_remuxed_10tracks(kf_cluster_off=7316068) | decode_err_points=0\n  - 최영아쌤/예비중3 예비고1 문법특강/[예비중3,예비고1 문법특강] 260122(목) 6회차 수업.mp4 | 792.94 MB | h264 1920x1080 | 6974.17s | faststart_known(1920x1080, kfs=1162) | decode_err_points=0\n  - 최영아쌤/예비중3 예비고1 문법특강/[예비중3,예비고1] 문법특강 260127(화) 7회차 수업.mp4 | 564.04 MB | h264 1920x1080 | 7231.67s | faststart_known(1920x1080, kfs=1205) | decode_err_points=0\n  - 최영아쌤/예비중3 예비고1 문법특강/[예비중3,예비고1] 문법특강 260129(목) 8회차 수업.mp4 | 705.79 MB | h264 1920x1080 | 7082.37s | faststart_known(1920x1080, kfs=1180) | decode_err_points=0\n  - 최영아쌤/예비중3 예비고1 문법특강/[예비중3,예비고1] 문법특강 260203(화) 9회차 수업.mp4 | 643.94 MB | h264 1920x1080 | 7124.57s | faststart_known(1920x1080, kfs=1187) | decode_err_points=0\n  - 최영아쌤/예비중3 예비고1 문법특강/[예비중3,예비고1] 문법특강 260205(목) 10회차 수업.mp4 | 564.82 MB | h264 1920x1080 | 7110.57s | faststart_known(1920x1080, kfs=1185) | decode_err_points=0\n  - 최영아쌤/예비중3 예비고1 문법특강/[예비중3,예비고1] 문법특강 260210(화) 11회차 수업.mp4 | 623.25 MB | h264 1920x1080 | 7087.07s | faststart_known(1920x1080, kfs=1181) | decode_err_points=0\n  - 최영아쌤/예비중3 예비고1 문법특강/[최영아쌤] [예비중3,예비고1 문법특강] 260106(화) 1회차 수업 (xu--6nLeYyM).mp4 | 681.21 MB | h264 1920x1080 | 7173.83s | tail_moov_clean_idr(kf=3961) | decode_err_points=0\n  - 최영아쌤/예비중3 예비고1 문법특강/[최영아쌤] [예비중3,예비고1 문법특강] 260113(화) 3회차 수업 (RTZEDmrBU-Q).mp4 | 674.09 MB | h264 1920x1080 | 7371.53s | tail_moov_clean_idr(kf=721) | decode_err_points=0\n  - 최영아쌤/예비중3 예비고1 문법특강/[최영아쌤] [예비중3,예비고1 문법특강] 260115(목) 4회차 수업 (Q0Tjzf9wp9I).mp4 | 733.16 MB | h264 1920x1080 | 7140.53s | tail_moov_clean_idr(kf=8641) | decode_err_points=0\n  - 최영아쌤/예비중3 예비고1 문법특강/[최영아쌤] [예비중3,예비고1 문법특강] 260120(화) 5회차 수업 (Ew6yeaie3qU).mp4 | 630.51 MB | h264 1920x1080 | 7034.83s | tail_moov_clean_idr(kf=5761) | decode_err_points=0\n  - 최영아쌤/예비중3 예비고1 문법특강/[최영아쌤] [예비중3,예비고1] 문법특강 260108(목) 2회차 수업 (f6lZOjZqoV4).mp4 | 702.29 MB | h264 1920x1080 | 7159.73s | tail_moov_clean_idr(kf=2341) | decode_err_points=0\n  - 최영아쌤/예비중3 예비고1 문법특강/[최영아쌤] [예비중3,예비고1] 문법특강 260212(목) 12회차 수업 (EbuGgxX1Sa4).mp4 | 638.38 MB | h264 1920x1080 | 6997.33s | tail_moov_clean_idr(kf=1441) | decode_err_points=0\n\n[복구 불가 소형 PDF 목록 (파일 전체 < enc_len=262,144B, 비암호화 데이터 0바이트)]\n  - 오성호T/단어 이미징/단어이미징_2407_2.nsm (87757 bytes < 262144 bytes)\n  - 오성호T/단어 이미징/단어이미징_2407_3.nsm (98951 bytes < 262144 bytes)\n  - 오성호T/단어 이미징/단어이미징_2407_4.nsm (89794 bytes < 262144 bytes)\n  - 오성호T/전치사 특강/전치사_2.nsm (118050 bytes < 262144 bytes)\n  - 오성호T/전치사 특강/전치사_3.nsm (151602 bytes < 262144 bytes)\n  - 오성호T/전치사 특강/전치사_4.nsm (122247 bytes < 262144 bytes)\n  - 오성호T/전치사 특강/전치사_5.nsm (117445 bytes < 262144 bytes)\n"
+}
