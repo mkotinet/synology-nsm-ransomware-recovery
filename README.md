@@ -48,17 +48,43 @@ NSM 랜섬웨어는 전체 파일을 암호화하지 않고 선두 4KB~256KB 헤
 
 ---
 
-## 3. 디렉토리 구조
+## 3. NSM Recovery Hub v2.0.0 웹 애플리케이션 (Synology NAS + Google Drive 통합)
+
+제미나이 카본(Gemini Carbon) 분석 알고리즘을 상시 운영 가능한 웹앱으로 고도화하여 Synology DS1019+ Portainer(Stack ID `54`) 및 공인 HTTPS 서브도메인에 배포했습니다.
+
+* **라이브 접속 URL**: **`https://recover.danminlove.com`** (Let's Encrypt 공식 SSL / HTTP/2 / TLSv1.3)
+* **지원 대상**:
+  1. **Synology DS1019+ NAS (`/volume1`, `/volume2`)**: 폴더 탐색 → HARR 푸터 자동 스캔 → 5대 엔진 복구·검증 → 원본 폴더 O(1) 원자적 승격(`uid=1026:gid=100`) → 검증 완료 `.nsm` 안전 삭제/보존 선택.
+  2. **Google Drive (`plex001@danminlove.com`)**: 개인 드라이브(`gdrive_personal`) 및 공유드라이브(`단민이공유방`, `0ACXZlocPxUjoUk9PVA`) 통합 스캔 → HTTP `Range` 128B HARR 푸터 피크(전체 다운로드 없이 복구 가능성 판별) → 1.2 TPS 쿼터 보호·65초 서킷브레이커 → 원위치 업로드 후 원격 `size` + `md5Checksum` 검증 완료 시에만 `.nsm` 정리.
+* **5대 포맷별 복구 엔진 (`app/engines/`)**: 동영상(`video_engine.py`), 오디오(`audio_engine.py`), 오피스/압축(`archive_engine.py`), 사진/`@eaDir`(`image_engine.py`), PDF(`pdf_engine.py`).
+* **보안 및 UX**: `mvkotinet` Auth Gate, Strict CSP(인라인 JS 0건), KST 감사 로그(`/api/audit`), PWA 설치(`manifest.json`, `sw.js`), 모바일/PC 듀얼 최적화 및 Zen 전체화면.
+
+---
+
+## 4. 디렉토리 구조
 
 ```
 synology-nsm-ransomware-recovery/
-├── README.md                           # 프로젝트 소개 및 실행 가이드
-├── 기술레포트.md                         # NSM 포렌식 분석 및 4대 비트스트림 복구 상세 기술서
-├── 트러블슈팅.md                         # 복구 엔진 개발 중 직면한 7대 난제와 해결 노트
+├── README.md                           # 프로젝트 소개, 웹앱 배포 및 실행 가이드
+├── 제미나이_카본_분석_및_조치방안.md     # 제미나이 카본 NSM 위협 분석 및 3단계 조치방안
+├── 기술레포트.md                         # 포렌식 분석, 4대 비디오 복구 및 v2.0.0 웹앱/SSL 보고서
+├── 트러블슈팅.md                         # 엔진·NPM·Google Drive 쿼터 등 11대 난제와 해결 노트
 ├── 제작히스토리.md                       # 전체 작업 타임라인 및 마일스톤 기록
+├── docker-compose.yml                  # Synology DS1019+ Portainer 배포 스택 정의
+├── requirements.txt                    # Python FastAPI / Pillow / pypdf 의존성
+├── version.json                        # 앱 버전(2.0.0) 및 릴리즈 메타데이터
+├── app/
+│   ├── main.py                         # FastAPI 서버, Auth Gate, CSP/PWA 헤더 및 REST API
+│   ├── worker.py                       # 백그라운드 NAS/Google Drive 스캔·복구·승격 워커
+│   ├── gdrive_client.py                # Google Drive API(1.2 TPS, Range 피크, MD5 검증)
+│   ├── harr.py                         # HARR 푸터 바이너리 파서 및 포맷 분류기
+│   ├── auth.py / db.py / config.py     # 관리자 인증(scrypt/PBKDF2), SQLite 영속성, KST 설정
+│   └── engines/                        # 5대 카본 복구 엔진 (video/audio/archive/image/pdf)
+├── public/                             # Vanilla ES JS PWA 프론트엔드 (index.html, app.js, sw.js 등)
+├── tests/                              # 10개 단위/통합 테스트 스위트 (Linux/FFmpeg 7.1.5 10/10 통과)
 ├── src/
-│   ├── recover_video_all.py            # 4대 복구 엔진이 탑재된 프로덕션 일괄 복구 스크립트
-│   └── verify_video_suite.py           # ffprobe 및 3지점 ffmpeg 디코딩 자동 검증 도구
+│   ├── recover_video_all.py            # 1단계 4대 비디오 복구 엔진 CLI 스크립트
+│   └── verify_video_suite.py           # ffprobe 및 3지점 ffmpeg 디코딩 자동 검증 CLI 도구
 └── artifacts/
     ├── RECOVERY_VIDEO_SUMMARY.txt      # 86개 전체 복구 영상 상세 검증 요약문
     └── RECOVERY_VIDEO_RESULTS.json     # 머신 판독용 전체 복구 및 검증 메타데이터 로그
@@ -66,25 +92,18 @@ synology-nsm-ransomware-recovery/
 
 ---
 
-## 4. 사용 방법 (Usage)
+## 5. 사용 방법 (Usage)
 
-### 4.1 사전 요구사항
-* Python 3.9+
-* FFmpeg & FFprobe (PATH에 등록되어 있어야 함)
-
-### 4.2 일괄 복구 실행
+### 5.1 웹앱 배포 (Synology Portainer)
 ```bash
-# 기본 사용법: 소스 폴더와 복구 출력 폴더 지정
-python3 src/recover_video_all.py /path/to/nsm_source_dir /path/to/output_dir
-
-# 예시: Synology NAS 볼륨 마운트 환경에서 실행
-python3 src/recover_video_all.py /volume1/video /volume1/cloud/recovered_carved/video
+# Portainer Stacks에 docker-compose.yml 등록 후 배포 (포트 8099, Named Volume nsm_recovery_hub_data)
+docker compose up -d
 ```
 
-### 4.3 복구 무결성 검증
+### 5.2 CLI 일괄 복구 및 검증
 ```bash
-# 복구된 영상 단일 파일 검증
-python3 src/verify_video_suite.py /path/to/output_dir/sample.mp4
+# 기본 사용법: 소스 폴더와 복구 출력 폴더 지정 (Python 3.9+, FFmpeg/FFprobe 필요)
+python3 src/recover_video_all.py /volume1/video /volume1/cloud/recovered_carved/video
 
 # 복구된 영상 디렉토리 전체 일괄 검증
 python3 src/verify_video_suite.py /path/to/output_dir
@@ -92,7 +111,7 @@ python3 src/verify_video_suite.py /path/to/output_dir
 
 ---
 
-## 5. 상세 문서 링크
+## 6. 상세 문서 링크
 * [제미나이 카본 분석 및 조치방안 (Gemini Carbon Forensic Analysis & Action Plan)](./제미나이_카본_분석_및_조치방안.md)
 * [기술레포트 (Forensic Analysis & Technical Report)](./기술레포트.md)
 * [트러블슈팅 노트 (Gotchas & Fixes)](./트러블슈팅.md)
@@ -100,5 +119,5 @@ python3 src/verify_video_suite.py /path/to/output_dir
 
 ---
 
-## 6. 라이선스
+## 7. 라이선스
 MIT License
