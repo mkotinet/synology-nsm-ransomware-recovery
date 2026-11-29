@@ -169,6 +169,121 @@ class TestServerAndAuth(unittest.TestCase):
         self.assertEqual(uploaded_records[0][1], "folder_parent_99")
         self.assertEqual(cleaned_ids, [("remote_nsm_123", "trash")])
 
+    def test_quarantine_preserves_subfolders_and_overwrite_protection(self):
+        # Create two different folders containing identically named 'doc.nsm'
+        for sub in ("A", "B"):
+            d = self.vol1 / "Download" / sub
+            d.mkdir(parents=True, exist_ok=True)
+            zp = self.tmp / f"doc_{sub}.zip"
+            with zipfile.ZipFile(zp, "w", compression=zipfile.ZIP_DEFLATED) as z:
+                z.writestr("000_pad.txt", "P" * 5000, compress_type=zipfile.ZIP_STORED)
+                z.writestr("body.txt", f"folder-{sub}")
+            (d / "doc.nsm").write_bytes(make_harr_nsm(zp.read_bytes(), "zip", enc_len=4096))
+
+        r1 = self.worker._process_single_nas_item("job_q", {"path": "/volume1/Download/A/doc.nsm"}, "recover_promote", "quarantine")
+        r2 = self.worker._process_single_nas_item("job_q", {"path": "/volume1/Download/B/doc.nsm"}, "recover_promote", "quarantine")
+        self.assertEqual(r1["status"], "ok")
+        self.assertEqual(r2["status"], "ok")
+        self.assertTrue((self.vol1 / ".nsm_quarantine" / "Download" / "A" / "doc.nsm").is_file())
+        self.assertTrue((self.vol1 / ".nsm_quarantine" / "Download" / "B" / "doc.nsm").is_file())
+
+        # Overwrite protection when an intact clean file already exists
+        existing_dir = self.vol1 / "Download" / "Protect"
+        existing_dir.mkdir(parents=True, exist_ok=True)
+        existing_clean = existing_dir / "keepme.zip"
+        existing_clean.write_bytes(b"ORIGINAL_CLEAN_CONTENT")
+        zp_p = self.tmp / "keepme_src.zip"
+        with zipfile.ZipFile(zp_p, "w", compression=zipfile.ZIP_DEFLATED) as z:
+            z.writestr("000_pad.txt", "P" * 5000, compress_type=zipfile.ZIP_STORED)
+            z.writestr("hello.txt", "world")
+        (existing_dir / "keepme.nsm").write_bytes(make_harr_nsm(zp_p.read_bytes(), "zip", enc_len=4096))
+
+        rp = self.worker._process_single_nas_item(
+            "job_p", {"path": "/volume1/Download/Protect/keepme.nsm"}, "recover_promote", "delete", overwrite_existing=False
+        )
+        self.assertEqual(rp["status"], "ok")
+        self.assertEqual(existing_clean.read_bytes(), b"ORIGINAL_CLEAN_CONTENT")
+        self.assertTrue((existing_dir / "keepme_recovered.zip").is_file())
+        self.assertTrue((existing_dir / "keepme.nsm").is_file())
+
+    def test_gdrive_duplicate_upload_skip_by_md5(self):
+        import hashlib
+        sample = self.tmp / "clean.bin"
+        sample.write_bytes(b"verified-recovered-payload-12345")
+        expected_md5 = hashlib.md5(sample.read_bytes()).hexdigest()
+        existing_meta = {
+            "id": "existing_drive_id_77",
+            "name": "clean.bin",
+            "size": str(sample.stat().st_size),
+            "md5Checksum": expected_md5,
+        }
+        with patch.object(self.gd, "find_existing_file_in_parent", return_value=existing_meta), \
+             patch.object(self.gd, "_request") as mock_req:
+            out = self.gd.upload_recovered_file(sample, "clean.bin", "parent_1")
+        self.assertTrue(out.get("deduplicated"))
+        self.assertEqual(out["id"], "existing_drive_id_77")
+        mock_req.assert_not_called()
+
+    def test_only_recoverable_filter_csv_export_and_retry_failed(self):
+        ok = self.client.post("/api/auth/login", json={"username": "mvkotinet", "password": os.environ.get("ADMIN_PIN", "danmin2026")})
+        hdrs = {"Authorization": f"Bearer {ok.json()['token']}"}
+
+        # Add an unrecoverable small PDF alongside ch1.nsm
+        (self.vol1 / "Download" / "Comics" / "tiny.nsm").write_bytes(make_harr_nsm(b"%PDF-tiny", "pdf", enc_len=4096))
+        sc = self.client.post("/api/nas/scan", json={"target_path": "/volume1/Download/Comics"}, headers=hdrs).json()["scan"]
+        self.assertEqual(sc["total_nsm"], 2)
+        self.assertEqual(sc["recoverable_cnt"], 1)
+
+        # only_recoverable=True queues ONLY the 1 recoverable zip, skipping tiny.nsm
+        st = self.client.post(
+            "/api/recover/start",
+            json={"source_type": "nas", "scan_id": sc["id"], "mode": "recover_only", "cleanup_mode": "keep", "only_recoverable": True},
+            headers=hdrs,
+        )
+        self.assertEqual(st.status_code, 200)
+        self.assertEqual(st.json()["queued_items"], 1)
+
+        # Seed a completed job with 1 failed item and verify CSV export + retry-failed
+        self.db.create_job("job_csv_1", "nas", "/volume1/Download", "", "recover_only", "keep", total_items=2)
+        self.db.add_job_item("job_csv_1", {"source_path": "/volume1/Download/Comics/ch1.nsm", "orig_name": "ch1.zip", "category": "archive", "status": "ok", "method": "zip_cd_carving"})
+        self.db.add_job_item("job_csv_1", {"source_path": "/volume1/Download/Comics/broken.nsm", "orig_name": "broken.mp4", "category": "video", "status": "failed", "error": "temp IO error"})
+
+        csv_res = self.client.get("/api/jobs/job_csv_1/export.csv", headers=hdrs)
+        self.assertEqual(csv_res.status_code, 200)
+        self.assertIn("text/csv", csv_res.headers.get("content-type", ""))
+        self.assertTrue(csv_res.text.startswith("\ufeff"))
+        self.assertIn("ch1.zip", csv_res.text)
+        self.assertIn("broken.mp4", csv_res.text)
+
+        retry_res = self.client.post("/api/jobs/job_csv_1/retry-failed", headers=hdrs)
+        self.assertEqual(retry_res.status_code, 200)
+        self.assertEqual(retry_res.json()["queued_items"], 1)
+
+    def test_pwa_version_consistency_and_boot_reconcile(self):
+        import json
+        from app import __version__
+        from app.config import BASE_DIR, PUBLIC_DIR
+
+        ver_meta = json.loads((BASE_DIR / "version.json").read_text(encoding="utf-8"))
+        idx_html = (PUBLIC_DIR / "index.html").read_text(encoding="utf-8")
+        sw_js = (PUBLIC_DIR / "sw.js").read_text(encoding="utf-8")
+
+        self.assertEqual(ver_meta["version"], __version__)
+        self.assertIn(f'content="{__version__}"', idx_html)
+        self.assertIn(f"style.css?v={__version__}", idx_html)
+        self.assertIn(f"app.js?v={__version__}", idx_html)
+        self.assertIn(f"nsm-recovery-hub-v{__version__}", sw_js)
+
+        # Boot reconciliation cleans leftover running/queued tasks
+        self.db.create_job("job_zombie", "nas", "/volume1/Download", "", "recover_only", "keep", total_items=5)
+        self.db.update_job("job_zombie", status="running")
+        self.db.create_scan("scan_zombie", "nas", "/volume1/Download")
+        rec = self.db.reconcile_interrupted_on_boot()
+        self.assertEqual(rec["jobs_reconciled"], 1)
+        self.assertEqual(rec["scans_reconciled"], 1)
+        self.assertEqual(self.db.get_job("job_zombie")["status"], "failed")
+        self.assertEqual(self.db.get_scan("scan_zombie")["status"], "failed")
+
 
 if __name__ == "__main__":
     unittest.main()

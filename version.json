@@ -1,25 +1,25 @@
 {
-  "version": "2.0.0",
-  "build": "20261129-01",
-  "released_at": "2026-11-29 21:25 KST",
+  "version": "2.1.0",
+  "build": "20261129-02",
+  "released_at": "2026-11-29 22:30 KST",
   "name": "NSM 랜섬웨어 자동 복구 허브 (NSM Recovery Hub)",
-  "title": "NSM Recovery Hub v2.0.0 — 시놀로지 NAS & Google Drive(plex001) 통합 복구 플랫폼",
-  "releaseNotes": "제미나이 카본의 3단계 포렌식·비트스트림 복구 전략을 기반으로 DS1019+ NAS 자동 복구·검증·원본 복귀 및 Google Drive(plex001 개인/공유드라이브) 원격 복원 웹앱을 신규 구축했습니다.",
+  "title": "NSM Recovery Hub v2.1.0 — 대용량 안정성·엔진 정밀도·쿼터 최적화 대규모 업그레이드",
+  "releaseNotes": "제미나이 카본 전수 감사 결과를 전량 반영하여 @eaDir 대소문자 구출, 격리 상대경로 보존, NAS/Google Drive 중복 보호, 16GB+ OOM 차단, Google Drive 벌크 폴더 캐싱, 64비트 co64·x264 SEI 합성, 비동기 대용량 스캔 및 CSV 리포트/실패 재시도 UX를 완성했습니다.",
   "features": [
     {
-      "icon": "🖥️",
-      "title": "DS1019+ NAS 자동 복구·검증·원본 폴더 원복",
-      "desc": "동영상(MP4/MKV), 오디오(MP3/M4A/FLAC/WAV), 압축·오피스(ZIP/EPUB/DOCX/XLSX), 사진(@eaDir 포함), PDF 다중 복구 엔진과 원자적 원본 복귀를 지원합니다."
+      "icon": "🛡️",
+      "title": "데이터 안전성 & 정확도 P0 4대 결함 완전 해결",
+      "desc": "소형 사진 @eaDir 대소문자 무시 구출 승격, 격리(.nsm_quarantine) 하위폴더 구조 보존, NAS 기존 파일 보호·GDrive MD5 중복 업로드 생략, 복구 가능 항목 정밀 큐잉 및 전 페이지 선택을 적용했습니다."
     },
     {
-      "icon": "☁️",
-      "title": "Google Drive(plex001) 개인·공유드라이브 원격 복구",
-      "desc": "HTTP Range HARR 푸터 사전 해독, 65초 분당 쿼터 서킷 브레이커, 무결성 MD5 검증 후 원 폴더 업로드 및 안전 휴지통 정리를 수행합니다."
+      "icon": "⚡",
+      "title": "3TB/20만 파일 대응 성능·메모리·API 쿼터 95% 최적화",
+      "desc": "비동기 NAS 스캔 분리, 60초 볼륨 캐시·SQLite 커넥션 누수 해소, 16GB+ 영상 O(1) 스트리밍 파싱, Google Drive 벌크 폴더 프리페치 및 형제 헤더 Job 캐싱을 구현했습니다."
     },
     {
-      "icon": "🔒",
-      "title": "weekreport 연동 관리자 보안 게이트 & PWA 지원",
-      "desc": "mvkotinet 계정 통합 인증, Strict CSP, 실시간 작업 큐/로그 스트리밍, 모바일/PC 듀얼 최적화 UI 및 PWA 설치를 제공합니다."
+      "icon": "🧬",
+      "title": "카본 엔진 고도화 & 대량 운영 UX (CSV 내보내기 · 실패 재시도)",
+      "desc": "4GB+ MP4 co64 자동 승격, x264 SEI avcC 역합성, MKV 실제 SPS 해상도 적용, GDrive 상위 폴더/카테고리 필터·실시간 MB 전송률 및 작업 결과 CSV 저장/실패 재시도를 추가했습니다."
     }
   ]
 }

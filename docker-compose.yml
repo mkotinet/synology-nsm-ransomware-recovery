@@ -47,12 +47,22 @@ services:
           chmod +x /usr/local/bin/rclone
           rm -rf /tmp/rclone.zip /tmp/rclone_dl
         fi
-        rm -rf /app_src
-        git clone --depth 1 https://github.com/mkotinet/synology-nsm-ransomware-recovery.git /app_src
+        if [ -d /app_src/.git ]; then
+          git -C /app_src fetch --depth 1 origin main
+          git -C /app_src reset --hard origin/main
+        else
+          rm -rf /app_src
+          git clone --depth 1 https://github.com/mkotinet/synology-nsm-ransomware-recovery.git /app_src
+        fi
         if [ ! -x /app/data/venv/bin/uvicorn ]; then
           python3 -m venv /app/data/venv
         fi
-        /app/data/venv/bin/pip install --no-cache-dir -r /app_src/requirements.txt
+        REQ_SHA=$$(sha256sum /app_src/requirements.txt | awk '{print $$1}')
+        OLD_SHA=$$(cat /app/data/venv/.req.sha256 2>/dev/null || true)
+        if [ "$$REQ_SHA" != "$$OLD_SHA" ]; then
+          /app/data/venv/bin/pip install --no-cache-dir -r /app_src/requirements.txt
+          echo "$$REQ_SHA" > /app/data/venv/.req.sha256
+        fi
         cd /app_src
         exec /app/data/venv/bin/uvicorn app.main:app --host 0.0.0.0 --port 8099
     networks:

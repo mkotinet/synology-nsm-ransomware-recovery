@@ -1,5 +1,5 @@
 /* ==========================================================================
-   NSM Recovery Hub v2.0.0 — Strict CSP Frontend Controller
+   NSM Recovery Hub v2.1.0 — Strict CSP Frontend Controller
    ========================================================================== */
 (() => {
   'use strict';
@@ -45,7 +45,8 @@
     return `${(n / Math.pow(1024, idx)).toFixed(idx >= 2 ? 2 : 0)} ${units[idx]}`;
   }
 
-  const CLIENT_VERSION = document.querySelector('meta[name="app-version"]')?.getAttribute('content') || '2.0.0';
+  const CLIENT_VERSION = document.querySelector('meta[name="app-version"]')?.getAttribute('content') || '2.1.0';
+  const PAGE_SIZE = 100;
   const $ = (id) => document.getElementById(id);
 
   const state = {
@@ -56,11 +57,23 @@
     pollTimer: null,
     lastKstDate: getKstDateString(),
     nasScan: null,
+    nasPendingScanId: null,
     nasFilterCat: 'all',
+    nasRecFilter: 'all',
+    nasSearch: '',
+    nasPage: 1,
+    nasSelectedSet: new Set(),
     gdriveScan: null,
     gdrivePendingScanId: null,
+    gdriveFilterCat: 'all',
+    gdriveRecFilter: 'all',
+    gdriveSearch: '',
+    gdrivePage: 1,
+    gdriveSelectedSet: new Set(),
     gdriveFolderId: 'root',
     gdriveFolderLabel: '전체 드라이브 (.nsm 검색)',
+    gdriveFolderStack: [],
+    activeModalJobId: null,
     lastActiveJobId: null,
     lastActiveJobStatus: null,
   };
@@ -220,6 +233,9 @@
     try {
       const data = await apiFetch('/api/status');
       renderStatus(data);
+      if (state.nasPendingScanId) {
+        checkPendingNasScan();
+      }
       if (state.gdrivePendingScanId) {
         checkPendingGdriveScan();
       }
@@ -335,17 +351,42 @@
     }
   }
 
+  function initScanSelection(sourceType, scan) {
+    const selSet = sourceType === 'nas' ? state.nasSelectedSet : state.gdriveSelectedSet;
+    selSet.clear();
+    const keyFn = sourceType === 'nas' ? (it) => it.path : (it) => it.file_id;
+    (scan?.items || []).forEach((it) => {
+      if (it.harr?.recoverable) {
+        const k = keyFn(it);
+        if (k) selSet.add(k);
+      }
+    });
+    if (sourceType === 'nas') state.nasPage = 1;
+    else state.gdrivePage = 1;
+  }
+
   async function scanNas() {
     const target = $('nasPathInput').value.trim();
     if (!target) return showToast('스캔할 NAS 경로를 입력하세요.');
     const btn = $('btnNasScan');
     btn.disabled = true;
-    btn.textContent = '⏳ 스캔 중...';
+    btn.textContent = '⏳ 스캔 요청 중...';
     try {
-      const res = await apiFetch('/api/nas/scan', { method: 'POST', body: { target_path: target, decode_harr: true } });
-      state.nasScan = res.scan;
-      renderNasScanTable();
-      showToast(`🔍 NAS 스캔 완료: .nsm ${res.scan.total_nsm}개 발견`);
+      const res = await apiFetch('/api/nas/scan', {
+        method: 'POST',
+        body: { target_path: target, decode_harr: true, async_mode: true },
+      });
+      if (res.scan) {
+        state.nasScan = res.scan;
+        initScanSelection('nas', res.scan);
+        renderScanTable('nas');
+        showToast(`🔍 NAS 스캔 완료: .nsm ${res.scan.total_nsm}개 발견`);
+      } else if (res.scan_id) {
+        state.nasPendingScanId = res.scan_id;
+        $('nasScanSummaryText').textContent = `⏳ ${target} 백그라운드 스캔 시작 중...`;
+        showToast('🔍 NAS 백그라운드 스캔을 시작했습니다.');
+        setTimeout(checkPendingNasScan, 700);
+      }
     } catch (e) {
       showToast(`❌ 스캔 실패: ${e.message}`);
     } finally {
@@ -354,39 +395,112 @@
     }
   }
 
+  async function checkPendingNasScan() {
+    if (!state.nasPendingScanId) return;
+    try {
+      const res = await apiFetch(`/api/scans/${encodeURIComponent(state.nasPendingScanId)}`);
+      const sc = res.scan;
+      if (sc.status === 'completed') {
+        state.nasPendingScanId = null;
+        state.nasScan = sc;
+        initScanSelection('nas', sc);
+        renderScanTable('nas');
+        showToast(`✅ NAS 스캔 완료: .nsm ${sc.total_nsm}개 (복구 가능 ${sc.recoverable_cnt}개)`);
+      } else if (sc.status === 'failed') {
+        state.nasPendingScanId = null;
+        $('nasScanSummaryText').textContent = `❌ 스캔 오류: ${sc.error || '알 수 없는 오류'}`;
+        showToast(`❌ NAS 스캔 실패: ${sc.error}`);
+      } else {
+        const dirs = sc.summary?.scanned_dirs || 0;
+        $('nasScanSummaryText').textContent = `⏳ NAS 스캔 진행 중... 폴더 ${dirs}개 탐색 · .nsm ${sc.total_nsm || 0}개 발견 (복구가능 ${sc.recoverable_cnt || 0}개)`;
+        setTimeout(checkPendingNasScan, 2000);
+      }
+    } catch {}
+  }
+
   async function loadScanDetail(scanId, type) {
     try {
       const res = await apiFetch(`/api/scans/${encodeURIComponent(scanId)}`);
       if (type === 'nas') {
         state.nasScan = res.scan;
-        renderNasScanTable();
+        initScanSelection('nas', res.scan);
+        renderScanTable('nas');
       } else {
         state.gdriveScan = res.scan;
-        renderGdriveScanTable();
+        initScanSelection('gdrive', res.scan);
+        renderScanTable('gdrive');
       }
     } catch {}
   }
 
-  function renderNasScanTable() {
-    const sc = state.nasScan;
-    const tbody = $('nasScanTbody');
-    if (!sc || !tbody) return;
-    $('nasScanSummaryText').textContent = `${sc.target} · 총 ${sc.total_nsm}개 (${formatBytes(sc.total_bytes)}) | 복구가능 ${sc.recoverable_cnt}개 · 불가 ${sc.unrecoverable_cnt}개 (${sc.finished_kst || sc.started_kst})`;
-    const items = (sc.items || []).filter((it) => {
-      if (state.nasFilterCat === 'all') return true;
-      return (it.harr?.category || 'other') === state.nasFilterCat;
+  function getFilteredScanItems(sourceType) {
+    const sc = sourceType === 'nas' ? state.nasScan : state.gdriveScan;
+    if (!sc || !Array.isArray(sc.items)) return [];
+    const cat = sourceType === 'nas' ? state.nasFilterCat : state.gdriveFilterCat;
+    const recF = sourceType === 'nas' ? state.nasRecFilter : state.gdriveRecFilter;
+    const q = (sourceType === 'nas' ? state.nasSearch : state.gdriveSearch).trim().toLowerCase();
+    return sc.items.filter((it) => {
+      const h = it.harr || {};
+      if (cat !== 'all' && (h.category || 'other') !== cat) return false;
+      if (recF === 'recoverable' && !h.recoverable) return false;
+      if (recF === 'unrecoverable' && h.recoverable) return false;
+      if (q) {
+        const hay = `${it.path || ''} ${it.name || ''} ${h.orig_ext || ''} ${h.category || ''}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
     });
-    if (items.length === 0) {
+  }
+
+  function renderScanTable(sourceType) {
+    const isNas = sourceType === 'nas';
+    const sc = isNas ? state.nasScan : state.gdriveScan;
+    const tbody = $(isNas ? 'nasScanTbody' : 'gdriveScanTbody');
+    if (!sc || !tbody) return;
+
+    const truncTxt = sc.summary?.truncated ? ' (최대치 도달)' : '';
+    $(isNas ? 'nasScanSummaryText' : 'gdriveScanSummaryText').textContent =
+      `${sc.target} · 총 ${sc.total_nsm}개${truncTxt} (${formatBytes(sc.total_bytes)}) | 복구가능 ${sc.recoverable_cnt}개 · 불가 ${sc.unrecoverable_cnt}개 (${sc.finished_kst || sc.started_kst || ''})`;
+
+    const filtered = getFilteredScanItems(sourceType);
+    const selSet = isNas ? state.nasSelectedSet : state.gdriveSelectedSet;
+    const keyFn = isNas ? (it) => it.path : (it) => it.file_id;
+    const chkClass = isNas ? 'chk-nas-item' : 'chk-gd-item';
+
+    const totalPages = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
+    let curPage = isNas ? state.nasPage : state.gdrivePage;
+    if (curPage > totalPages) curPage = totalPages;
+    if (curPage < 1) curPage = 1;
+    if (isNas) state.nasPage = curPage;
+    else state.gdrivePage = curPage;
+
+    const startIdx = (curPage - 1) * PAGE_SIZE;
+    const pageItems = filtered.slice(startIdx, startIdx + PAGE_SIZE);
+
+    $(isNas ? 'nasSelectedBadge' : 'gdriveSelectedBadge').textContent = `선택 ${selSet.size}건`;
+    $(isNas ? 'nasPageInfo' : 'gdrivePageInfo').textContent = `${curPage} / ${totalPages} 페이지 (필터 결과 ${filtered.length}건)`;
+    $(isNas ? 'btnNasPrevPage' : 'btnGdrivePrevPage').disabled = curPage <= 1;
+    $(isNas ? 'btnNasNextPage' : 'btnGdriveNextPage').disabled = curPage >= totalPages;
+
+    const chkAll = $(isNas ? 'chkNasAll' : 'chkGdriveAll');
+    if (chkAll) {
+      chkAll.checked = filtered.length > 0 && filtered.every((it) => selSet.has(keyFn(it)));
+    }
+
+    if (pageItems.length === 0) {
       tbody.innerHTML = '<tr><td colspan="6" class="empty-cell">해당 조건의 .nsm 파일이 없습니다.</td></tr>';
       return;
     }
-    tbody.innerHTML = items.slice(0, 400).map((it) => {
+
+    tbody.innerHTML = pageItems.map((it) => {
       const h = it.harr || {};
+      const key = keyFn(it);
+      const checked = selSet.has(key) ? 'checked' : '';
       const recBadge = h.recoverable
         ? `<span class="status-badge status-ok">복구 가능 (${escapeHtml(h.category)})</span>`
         : `<span class="status-badge status-unrec">불가 · ${escapeHtml(h.recover_reason || '암호화')}</span>`;
       return `<tr>
-        <td><input type="checkbox" class="chk-nas-item" value="${escapeHtml(it.path)}" ${h.recoverable ? 'checked' : ''}></td>
+        <td><input type="checkbox" class="${chkClass}" value="${escapeHtml(key)}" ${checked}></td>
         <td class="mono-cell">${escapeHtml(it.path)}</td>
         <td><code>${escapeHtml(h.orig_ext || '?')}</code> (${escapeHtml(h.category || '-')})</td>
         <td>${formatBytes(it.size)}</td>
@@ -396,6 +510,9 @@
     }).join('');
   }
 
+  function renderNasScanTable() { renderScanTable('nas'); }
+  function renderGdriveScanTable() { renderScanTable('gdrive'); }
+
   async function startRecoveryJob(sourceType, onlySelected) {
     const sc = sourceType === 'nas' ? state.nasScan : state.gdriveScan;
     if (!sc) return showToast('먼저 스캔을 실행해 주세요.');
@@ -404,13 +521,12 @@
 
     let selectedPaths = null;
     if (onlySelected) {
-      const cls = sourceType === 'nas' ? '.chk-nas-item:checked' : '.chk-gd-item:checked';
-      selectedPaths = Array.from(document.querySelectorAll(cls)).map((el) => el.value);
+      const selSet = sourceType === 'nas' ? state.nasSelectedSet : state.gdriveSelectedSet;
+      selectedPaths = Array.from(selSet);
       if (selectedPaths.length === 0) return showToast('선택된 파일이 없습니다.');
-    } else if (sourceType === 'nas' && state.nasFilterCat !== 'all') {
-      // Respect active category filter if running 'All visible'
     }
 
+    const activeCat = sourceType === 'nas' ? state.nasFilterCat : state.gdriveFilterCat;
     try {
       const res = await apiFetch('/api/recover/start', {
         method: 'POST',
@@ -422,7 +538,8 @@
           mode,
           cleanup_mode: cleanup,
           selected_paths: selectedPaths,
-          include_categories: !onlySelected && sourceType === 'nas' && state.nasFilterCat !== 'all' ? [state.nasFilterCat] : null,
+          include_categories: !onlySelected && activeCat !== 'all' ? [activeCat] : null,
+          only_recoverable: !onlySelected,
         },
       });
       showToast(`🚀 복구 작업 등록 완료 (${res.queued_items}개 파일)`);
@@ -495,6 +612,7 @@
       if (sc.status === 'completed') {
         state.gdrivePendingScanId = null;
         state.gdriveScan = sc;
+        initScanSelection('gdrive', sc);
         renderGdriveScanTable();
         showToast(`✅ Google Drive 스캔 완료: ${sc.total_nsm}개 .nsm 발견`);
       } else if (sc.status === 'failed') {
@@ -506,30 +624,9 @@
     } catch {}
   }
 
-  function renderGdriveScanTable() {
-    const sc = state.gdriveScan;
-    const tbody = $('gdriveScanTbody');
-    if (!sc || !tbody) return;
-    $('gdriveScanSummaryText').textContent = `${sc.target} · 총 ${sc.total_nsm}개 (${formatBytes(sc.total_bytes)}) | 복구가능 ${sc.recoverable_cnt}개 · 불가 ${sc.unrecoverable_cnt}개 (${sc.finished_kst || ''})`;
-    const items = sc.items || [];
-    if (items.length === 0) {
-      tbody.innerHTML = '<tr><td colspan="6" class="empty-cell">발견된 .nsm 파일이 없습니다.</td></tr>';
-      return;
-    }
-    tbody.innerHTML = items.slice(0, 400).map((it) => {
-      const h = it.harr || {};
-      const recBadge = h.recoverable
-        ? `<span class="status-badge status-ok">복구 가능 (${escapeHtml(h.category)})</span>`
-        : `<span class="status-badge status-unrec">불가 · ${escapeHtml(h.recover_reason || '암호화')}</span>`;
-      return `<tr>
-        <td><input type="checkbox" class="chk-gd-item" value="${escapeHtml(it.file_id)}" ${h.recoverable ? 'checked' : ''}></td>
-        <td class="mono-cell">${escapeHtml(it.path)}</td>
-        <td><code>${escapeHtml(h.orig_ext || '?')}</code> (${escapeHtml(h.category || '-')})</td>
-        <td>${formatBytes(it.size)}</td>
-        <td>${formatBytes(h.enc_len || 0)}</td>
-        <td>${recBadge}</td>
-      </tr>`;
-    }).join('');
+  function updateGdriveNavButtons() {
+    const upBtn = $('btnGdriveUp');
+    if (upBtn) upBtn.disabled = state.gdriveFolderStack.length === 0;
   }
 
   // --- Jobs & Modals ---
@@ -561,8 +658,10 @@
     try {
       const res = await apiFetch(`/api/jobs/${encodeURIComponent(jobId)}`);
       const j = res.job;
+      state.activeModalJobId = j.id;
       $('modalJobTitle').textContent = `작업 상세: ${j.id}`;
-      $('modalJobSummary').textContent = `대상: ${j.target} | 방식: ${j.mode} (${j.cleanup_mode}) | 성공 ${j.ok_items} · 원본복귀 ${j.promoted_items} · 실패 ${j.fail_items}`;
+      $('modalJobSummary').textContent = `대상: ${j.target} | 방식: ${j.mode} (${j.cleanup_mode}) | 성공 ${j.ok_items} · 원본복귀 ${j.promoted_items} · 불가 ${j.unrecoverable_items} · 실패 ${j.fail_items}`;
+      $('btnJobRetryFailed')?.classList.toggle('hidden', Number(j.fail_items || 0) <= 0);
       const rows = (j.items || []).map((it) => `<tr>
         <td class="mono-cell">${escapeHtml(it.orig_name)}</td>
         <td>${escapeHtml(it.category)}</td>
@@ -578,6 +677,40 @@
     }
   }
 
+  async function downloadJobCsv(jobId) {
+    if (!jobId) return;
+    try {
+      const res = await fetch(`/api/jobs/${encodeURIComponent(jobId)}/export.csv`, {
+        headers: state.token ? { Authorization: `Bearer ${state.token}` } : {},
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `nsm_${jobId}.csv`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      showToast('📥 CSV 리포트를 저장했습니다.');
+    } catch (e) {
+      showToast(`❌ CSV 내보내기 실패: ${e.message}`);
+    }
+  }
+
+  async function retryJobFailed(jobId) {
+    if (!jobId) return;
+    try {
+      const res = await apiFetch(`/api/jobs/${encodeURIComponent(jobId)}/retry-failed`, { method: 'POST' });
+      $('modalJobDetail')?.classList.add('hidden');
+      showToast(`↻ 실패 항목 ${res.queued_items}건 재시도 작업을 등록했습니다.`);
+      refreshStatus();
+    } catch (e) {
+      showToast(`❌ 재시도 요청 실패: ${e.message}`);
+    }
+  }
+
   // --- Settings & Audit ---
   async function loadSettingsAndAudit() {
     try {
@@ -589,6 +722,7 @@
       $('setWatchPaths').value = (s.watch_nas_paths || []).join(', ');
       $('setGdriveTps').value = s.gdrive_tps_limit || 1.2;
       $('setNasCleanup').value = s.nas_cleanup_mode || 'delete';
+      if ($('setNasOverwrite')) $('setNasOverwrite').checked = !!s.nas_overwrite_existing;
       $('oauthStatusText').textContent = gc.has_custom_client_id
         ? '✅ 개인 Google OAuth Client ID 적용 중 (전용 고속 쿼터)'
         : '⚠️ 공용 rclone Client ID(202264815644) 사용 중 — 필요 시 개인 OAuth 키를 적용하면 분당 제한 없이 동작합니다.';
@@ -701,6 +835,8 @@
     });
     $('btnCloseJobModal')?.addEventListener('click', () => $('modalJobDetail')?.classList.add('hidden'));
     $('btnJobModalOk')?.addEventListener('click', () => $('modalJobDetail')?.classList.add('hidden'));
+    $('btnJobExportCsv')?.addEventListener('click', () => downloadJobCsv(state.activeModalJobId));
+    $('btnJobRetryFailed')?.addEventListener('click', () => retryJobFailed(state.activeModalJobId));
 
     // Tab Switcher
     document.querySelectorAll('.tab-btn').forEach((btn) => {
@@ -712,7 +848,7 @@
       });
     });
 
-    // NAS Browsing & Scanning
+    // NAS Browsing, Filtering, Pagination & Selection
     $('btnNasUp')?.addEventListener('click', () => {
       const cur = $('nasPathInput').value.trim().replace(/\/+$/, '');
       const parts = cur.split('/').filter(Boolean);
@@ -730,39 +866,110 @@
       document.querySelectorAll('#nasCategoryPills .pill-btn').forEach((b) => b.classList.remove('active'));
       p.classList.add('active');
       state.nasFilterCat = p.dataset.cat;
+      state.nasPage = 1;
       renderNasScanTable();
     });
+    $('nasSearchInput')?.addEventListener('input', (e) => {
+      state.nasSearch = e.target.value || '';
+      state.nasPage = 1;
+      renderNasScanTable();
+    });
+    $('nasRecFilter')?.addEventListener('change', (e) => {
+      state.nasRecFilter = e.target.value || 'all';
+      state.nasPage = 1;
+      renderNasScanTable();
+    });
+    $('btnNasPrevPage')?.addEventListener('click', () => { state.nasPage -= 1; renderNasScanTable(); });
+    $('btnNasNextPage')?.addEventListener('click', () => { state.nasPage += 1; renderNasScanTable(); });
+    $('nasScanTbody')?.addEventListener('change', (e) => {
+      if (!e.target.classList.contains('chk-nas-item')) return;
+      if (e.target.checked) state.nasSelectedSet.add(e.target.value);
+      else state.nasSelectedSet.delete(e.target.value);
+      $('nasSelectedBadge').textContent = `선택 ${state.nasSelectedSet.size}건`;
+    });
     $('chkNasAll')?.addEventListener('change', (e) => {
-      document.querySelectorAll('.chk-nas-item').forEach((c) => { c.checked = e.target.checked; });
+      const filtered = getFilteredScanItems('nas');
+      filtered.forEach((it) => {
+        if (e.target.checked) state.nasSelectedSet.add(it.path);
+        else state.nasSelectedSet.delete(it.path);
+      });
+      renderNasScanTable();
     });
     $('btnNasRecoverAll')?.addEventListener('click', () => startRecoveryJob('nas', false));
     $('btnNasRecoverSelected')?.addEventListener('click', () => startRecoveryJob('nas', true));
 
-    // Google Drive Actions
+    // Google Drive Navigation, Filtering, Pagination & Selection
     $('btnGdriveRefreshDrives')?.addEventListener('click', loadGdriveDrives);
     $('gdriveDriveSelect')?.addEventListener('change', (e) => {
+      state.gdriveFolderStack = [];
       state.gdriveFolderId = 'root';
       state.gdriveFolderLabel = '전체 드라이브 (.nsm 검색)';
       $('gdriveFolderLabel').value = state.gdriveFolderLabel;
+      updateGdriveNavButtons();
       loadGdriveFolders(e.target.value, 'root');
     });
     $('gdriveFolderChips')?.addEventListener('click', (e) => {
       const btn = e.target.closest('[data-gd-fid]');
       if (!btn) return;
+      state.gdriveFolderStack.push({ id: state.gdriveFolderId, label: state.gdriveFolderLabel });
       state.gdriveFolderId = btn.dataset.gdFid;
       state.gdriveFolderLabel = btn.dataset.gdFname;
       $('gdriveFolderLabel').value = `📂 ${btn.dataset.gdFname}`;
+      updateGdriveNavButtons();
       loadGdriveFolders($('gdriveDriveSelect').value, btn.dataset.gdFid);
     });
+    $('btnGdriveUp')?.addEventListener('click', () => {
+      const prev = state.gdriveFolderStack.pop();
+      if (!prev) return;
+      state.gdriveFolderId = prev.id;
+      state.gdriveFolderLabel = prev.label;
+      $('gdriveFolderLabel').value = prev.id === 'root' ? prev.label : `📂 ${prev.label}`;
+      updateGdriveNavButtons();
+      loadGdriveFolders($('gdriveDriveSelect').value, prev.id);
+    });
     $('btnGdriveRootReset')?.addEventListener('click', () => {
+      state.gdriveFolderStack = [];
       state.gdriveFolderId = 'root';
       state.gdriveFolderLabel = '전체 드라이브 (.nsm 검색)';
       $('gdriveFolderLabel').value = state.gdriveFolderLabel;
+      updateGdriveNavButtons();
       loadGdriveFolders($('gdriveDriveSelect').value, 'root');
     });
     $('btnGdriveScan')?.addEventListener('click', scanGdrive);
+    $('gdriveCategoryPills')?.addEventListener('click', (e) => {
+      const p = e.target.closest('[data-gd-cat]');
+      if (!p) return;
+      document.querySelectorAll('#gdriveCategoryPills .pill-btn').forEach((b) => b.classList.remove('active'));
+      p.classList.add('active');
+      state.gdriveFilterCat = p.dataset.gdCat;
+      state.gdrivePage = 1;
+      renderGdriveScanTable();
+    });
+    $('gdriveSearchInput')?.addEventListener('input', (e) => {
+      state.gdriveSearch = e.target.value || '';
+      state.gdrivePage = 1;
+      renderGdriveScanTable();
+    });
+    $('gdriveRecFilter')?.addEventListener('change', (e) => {
+      state.gdriveRecFilter = e.target.value || 'all';
+      state.gdrivePage = 1;
+      renderGdriveScanTable();
+    });
+    $('btnGdrivePrevPage')?.addEventListener('click', () => { state.gdrivePage -= 1; renderGdriveScanTable(); });
+    $('btnGdriveNextPage')?.addEventListener('click', () => { state.gdrivePage += 1; renderGdriveScanTable(); });
+    $('gdriveScanTbody')?.addEventListener('change', (e) => {
+      if (!e.target.classList.contains('chk-gd-item')) return;
+      if (e.target.checked) state.gdriveSelectedSet.add(e.target.value);
+      else state.gdriveSelectedSet.delete(e.target.value);
+      $('gdriveSelectedBadge').textContent = `선택 ${state.gdriveSelectedSet.size}건`;
+    });
     $('chkGdriveAll')?.addEventListener('change', (e) => {
-      document.querySelectorAll('.chk-gd-item').forEach((c) => { c.checked = e.target.checked; });
+      const filtered = getFilteredScanItems('gdrive');
+      filtered.forEach((it) => {
+        if (e.target.checked) state.gdriveSelectedSet.add(it.file_id);
+        else state.gdriveSelectedSet.delete(it.file_id);
+      });
+      renderGdriveScanTable();
     });
     $('btnGdriveRecoverAll')?.addEventListener('click', () => startRecoveryJob('gdrive', false));
     $('btnGdriveRecoverSelected')?.addEventListener('click', () => startRecoveryJob('gdrive', true));
@@ -792,6 +999,7 @@
             watch_nas_paths: paths,
             gdrive_tps_limit: Number($('setGdriveTps').value || 1.2),
             nas_cleanup_mode: $('setNasCleanup').value,
+            nas_overwrite_existing: !!$('setNasOverwrite')?.checked,
           },
         });
         showToast('💾 복구 정책 및 자동 감시 설정이 저장되었습니다.');

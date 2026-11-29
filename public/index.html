@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
-  <meta name="app-version" content="2.0.0">
+  <meta name="app-version" content="2.1.0">
   <meta name="theme-color" content="#0b0f17">
   <meta name="mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-capable" content="yes">
@@ -12,7 +12,7 @@
   <link rel="manifest" href="/manifest.json">
   <link rel="icon" type="image/png" sizes="192x192" href="/static/icons/icon-192.png">
   <link rel="apple-touch-icon" sizes="180x180" href="/static/icons/apple-touch-icon.png">
-  <link rel="stylesheet" href="/static/style.css?v=2.0.0">
+  <link rel="stylesheet" href="/static/style.css?v=2.1.0">
 </head>
 <body>
   <!-- 0) 비인가자 정보 노출 원천 차단 인증 게이트웨이 -->
@@ -70,7 +70,7 @@
           <div class="brand-group">
             <img src="/static/icons/icon-192.png" alt="" class="brand-logo" width="36" height="36">
             <div>
-              <h1 class="brand-title">NSM Recovery Hub <span class="ver-pill" id="verBadge">v2.0.0</span></h1>
+              <h1 class="brand-title">NSM Recovery Hub <span class="ver-pill" id="verBadge">v2.1.0</span></h1>
               <p class="brand-sub" id="kstClock">KST 동기화 중...</p>
             </div>
           </div>
@@ -204,6 +204,15 @@
               <button type="button" class="pill-btn" data-cat="pdf">📄 PDF</button>
             </div>
           </div>
+          <div class="table-toolbar">
+            <input type="text" id="nasSearchInput" class="toolbar-search" placeholder="🔎 파일명·경로·확장자 검색...">
+            <select id="nasRecFilter" class="toolbar-select">
+              <option value="all">복구 판정: 전체</option>
+              <option value="recoverable">복구 가능만</option>
+              <option value="unrecoverable">복구 불가만</option>
+            </select>
+            <span class="selected-pill" id="nasSelectedBadge">선택 0건</span>
+          </div>
           <div class="table-wrap">
             <table class="data-table">
               <thead>
@@ -220,6 +229,11 @@
                 <tr><td colspan="6" class="empty-cell">경로를 선택하고 [.nsm 스캔]을 눌러 주세요.</td></tr>
               </tbody>
             </table>
+          </div>
+          <div class="pagination-bar" id="nasPagination">
+            <button type="button" class="btn-chip" id="btnNasPrevPage" disabled>◀ 이전</button>
+            <span class="muted-text" id="nasPageInfo">1 / 1 페이지 (0건)</span>
+            <button type="button" class="btn-chip" id="btnNasNextPage" disabled>다음 ▶</button>
           </div>
         </div>
       </section>
@@ -247,6 +261,7 @@
             <div class="dir-chips" id="gdriveFolderChips"></div>
             <div class="action-bar">
               <button type="button" class="btn-primary" id="btnGdriveScan">🔍 Google Drive .nsm 정밀 스캔</button>
+              <button type="button" class="btn-chip" id="btnGdriveUp" disabled>⬆ 상위 폴더</button>
               <button type="button" class="btn-ghost-sm" id="btnGdriveRootReset">🏠 루트로 초기화</button>
             </div>
           </div>
@@ -276,7 +291,7 @@
               <button type="button" class="btn-success" id="btnGdriveRecoverAll">⚡ 복구 가능 전체 원격 복원</button>
               <button type="button" class="btn-secondary" id="btnGdriveRecoverSelected">☑ 선택 항목만 실행</button>
             </div>
-            <p class="muted-text" style="margin-top:8px;">※ Google Drive 파일은 HTTP Range(128B) 요청으로 푸터만 먼저 판독해 불필요한 대용량 다운로드를 방지하며, 업로드 완료 시 MD5 체크섬 일치 검증 후에만 휴지통으로 이동합니다.</p>
+            <p class="muted-text" style="margin-top:8px;">※ Google Drive 파일은 벌크 폴더 캐싱 + HTTP Range(128B) 푸터 판독으로 쿼터를 95% 절약하며, 동일 MD5 중복 업로드를 자동 방지합니다.</p>
           </div>
         </div>
 
@@ -286,6 +301,24 @@
               <h2>📋 Google Drive 스캔 결과</h2>
               <p class="muted-text" id="gdriveScanSummaryText">드라이브를 스캔하면 개인/공유 드라이브 내 .nsm 파일 목록이 표시됩니다.</p>
             </div>
+            <div class="filter-pills" id="gdriveCategoryPills">
+              <button type="button" class="pill-btn active" data-gd-cat="all">전체</button>
+              <button type="button" class="pill-btn" data-gd-cat="video">🎬 동영상</button>
+              <button type="button" class="pill-btn" data-gd-cat="audio">🎵 오디오</button>
+              <button type="button" class="pill-btn" data-gd-cat="archive">📦 압축</button>
+              <button type="button" class="pill-btn" data-gd-cat="office">📊 오피스</button>
+              <button type="button" class="pill-btn" data-gd-cat="image">🖼️ 사진</button>
+              <button type="button" class="pill-btn" data-gd-cat="pdf">📄 PDF</button>
+            </div>
+          </div>
+          <div class="table-toolbar">
+            <input type="text" id="gdriveSearchInput" class="toolbar-search" placeholder="🔎 드라이브 경로·파일명·확장자 검색...">
+            <select id="gdriveRecFilter" class="toolbar-select">
+              <option value="all">복구 판정: 전체</option>
+              <option value="recoverable">복구 가능만</option>
+              <option value="unrecoverable">복구 불가만</option>
+            </select>
+            <span class="selected-pill" id="gdriveSelectedBadge">선택 0건</span>
           </div>
           <div class="table-wrap">
             <table class="data-table">
@@ -303,6 +336,11 @@
                 <tr><td colspan="6" class="empty-cell">드라이브 영역 선택 후 [.nsm 정밀 스캔]을 실행하세요.</td></tr>
               </tbody>
             </table>
+          </div>
+          <div class="pagination-bar" id="gdrivePagination">
+            <button type="button" class="btn-chip" id="btnGdrivePrevPage" disabled>◀ 이전</button>
+            <span class="muted-text" id="gdrivePageInfo">1 / 1 페이지 (0건)</span>
+            <button type="button" class="btn-chip" id="btnGdriveNextPage" disabled>다음 ▶</button>
           </div>
         </div>
       </section>
@@ -375,6 +413,10 @@
                   </select>
                 </label>
               </div>
+              <label class="checkbox-inline">
+                <input type="checkbox" id="setNasOverwrite">
+                <span>원본 폴더에 동일 이름 정상 파일 존재 시 덮어쓰기 허용 (미체크 시 _recovered로 안전 분리 저장)</span>
+              </label>
               <button type="submit" class="btn-primary">💾 정책 저장</button>
             </form>
           </div>
@@ -444,6 +486,8 @@
         </div>
       </div>
       <div class="modal-actions">
+        <button type="button" class="btn-secondary hidden" id="btnJobRetryFailed">↻ 실패 항목만 재시도</button>
+        <button type="button" class="btn-secondary" id="btnJobExportCsv">📥 CSV 리포트 저장</button>
         <button type="button" class="btn-primary" id="btnJobModalOk">닫기</button>
       </div>
     </div>
@@ -453,7 +497,7 @@
   <div class="modal-backdrop hidden" id="modalWhatsNew">
     <div class="modal-sheet">
       <div class="modal-header">
-        <h3>🚀 새로운 업데이트 <span class="ver-pill" id="whatsNewVerBadge">v2.0.0</span></h3>
+        <h3>🚀 새로운 업데이트 <span class="ver-pill" id="whatsNewVerBadge">v2.1.0</span></h3>
         <button type="button" class="btn-close-modal" id="btnCloseWhatsNew">✕</button>
       </div>
       <div class="modal-body" id="whatsNewBody"></div>
@@ -488,6 +532,6 @@
   </div>
 
   <div class="toast-container" id="toastContainer"></div>
-  <script src="/static/app.js?v=2.0.0"></script>
+  <script src="/static/app.js?v=2.1.0"></script>
 </body>
 </html>

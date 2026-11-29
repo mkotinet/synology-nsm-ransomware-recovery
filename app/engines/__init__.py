@@ -31,13 +31,8 @@ def recover_and_verify_file(
         raise ValueError(f"Valid HARR footer missing: {harr.recover_reason}")
 
     if orig_size <= enc_len:
-        if cat == "image":
-            thumb = find_synology_eadir_thumb(src_nsm_path, orig_name)
-            if thumb is not None:
-                return recover_and_verify_image(
-                    src_nsm_path, out_path, orig_size, enc_len, ext, orig_name, sibling_head_bytes
-                )
-        raise ValueError(harr.recover_reason or f"Unrecoverable size ({orig_size} <= {enc_len})")
+        if cat != "image" or find_synology_eadir_thumb(src_nsm_path, orig_name, verify_pixels=False) is None:
+            raise ValueError(harr.recover_reason or f"Unrecoverable size ({orig_size} <= {enc_len})")
 
     os.makedirs(os.path.dirname(out_path), exist_ok=True)
     tmp_out = out_path + f".staging{ext}"

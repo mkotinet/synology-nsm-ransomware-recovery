@@ -15,7 +15,9 @@ AUDIO_EXTS = {
 }
 ARCHIVE_EXTS = {".zip", ".cbz", ".epub"}
 OFFICE_EXTS = {".docx", ".xlsx", ".pptx", ".hwpx"}
-IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp"}
+JPEG_IMAGE_EXTS = {".jpg", ".jpeg"}
+NON_JPEG_IMAGE_EXTS = {".png", ".webp", ".gif", ".bmp"}
+IMAGE_EXTS = JPEG_IMAGE_EXTS | NON_JPEG_IMAGE_EXTS
 PDF_EXTS = {".pdf"}
 
 KNOWN_RECOVERABLE_EXTS = (
@@ -151,6 +153,11 @@ def parse_harr_footer_bytes(tail_bytes: bytes, total_file_size: int, filename: s
         info.recover_reason = (
             f"원본 크기({orig_size:,}B)가 암호화 길이({enc_len:,}B) 이하로 평문이 남지 않았습니다."
         )
+    elif cat == "image" and authoritative_ext in NON_JPEG_IMAGE_EXTS:
+        info.recoverable = False
+        info.recover_reason = (
+            f"비-JPEG 이미지({authoritative_ext}) — NAS @eaDir 썸네일 존재 시에만 구출 가능"
+        )
     elif cat in ("video", "audio", "archive", "office", "image", "pdf"):
         info.recoverable = True
         info.recover_reason = f"평문 {orig_size - enc_len:,}B 생존 — {cat} 복구 엔진 지원"
@@ -161,9 +168,9 @@ def parse_harr_footer_bytes(tail_bytes: bytes, total_file_size: int, filename: s
     return info
 
 
-def parse_harr_footer_file(path: str | os.PathLike) -> HarrInfo:
+def parse_harr_footer_file(path: str | os.PathLike, known_size: int | None = None) -> HarrInfo:
     """Read tail of local .nsm file cleanly and return HarrInfo."""
-    sz = os.path.getsize(path)
+    sz = known_size if known_size is not None else os.path.getsize(path)
     if sz < 50:
         return parse_harr_footer_bytes(b"", sz, os.path.basename(str(path)))
     read_n = min(sz, 128)

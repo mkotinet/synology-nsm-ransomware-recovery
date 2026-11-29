@@ -37,14 +37,39 @@ class GoogleDriveClient:
         self._last_req_ts = 0.0
         self._cooldown_until_ts = 0.0
         self._cooldown_reason = ""
+        self._cfg_cache_mtime: int = -1
+        self._cfg_cache_val: dict | None = None
         self._session = requests.Session()
         self._session.headers.update({"User-Agent": "rclone/v1.73.2"})
 
     def get_config_status(self) -> dict:
-        """Inspect rclone.conf safely without returning any secret tokens."""
+        """Inspect rclone.conf safely with mtime caching, without returning any secret tokens."""
+        cd_rem = max(0, int(self._cooldown_until_ts - time.time()))
+        cd_reason = self._cooldown_reason if cd_rem > 0 else ""
+
         if not self.conf_path.is_file():
-            return {"configured": False, "remotes": [], "has_custom_client_id": False}
-        cp = configparser.ConfigParser()
+            return {
+                "configured": False,
+                "remotes": [],
+                "has_custom_client_id": False,
+                "cooldown_remaining_sec": cd_rem,
+                "cooldown_reason": cd_reason,
+            }
+
+        try:
+            mtime_ns = self.conf_path.stat().st_mtime_ns
+        except OSError:
+            mtime_ns = -1
+
+        if self._cfg_cache_val is not None and mtime_ns == self._cfg_cache_mtime:
+            return {
+                **self._cfg_cache_val,
+                "cooldown_remaining_sec": cd_rem,
+                "cooldown_reason": cd_reason,
+            }
+
+        cp = configparser.ConfigParser(interpolation=None)
+        cp.optionxform = str
         try:
             cp.read(str(self.conf_path), encoding="utf-8")
         except Exception as e:
@@ -63,16 +88,21 @@ class GoogleDriveClient:
                     "has_custom_client_id": bool(cid),
                 })
 
-        return {
+        base_cfg = {
             "configured": bool(drive_remotes),
             "remotes": drive_remotes,
             "has_custom_client_id": has_custom_cid,
-            "cooldown_remaining_sec": max(0, int(self._cooldown_until_ts - time.time())),
-            "cooldown_reason": self._cooldown_reason if self._cooldown_until_ts > time.time() else "",
+        }
+        self._cfg_cache_mtime = mtime_ns
+        self._cfg_cache_val = base_cfg
+        return {
+            **base_cfg,
+            "cooldown_remaining_sec": cd_rem,
+            "cooldown_reason": cd_reason,
         }
 
     def update_custom_oauth_client(self, client_id: str, client_secret: str) -> dict:
-        """Update custom Google OAuth client_id & client_secret in rclone.conf for Drive remotes."""
+        """Update custom Google OAuth client_id & client_secret in rclone.conf safely with backup."""
         cid = client_id.strip()
         csec = client_secret.strip()
         if not cid or not csec:
@@ -81,7 +111,13 @@ class GoogleDriveClient:
             raise FileNotFoundError(f"rclone 설정 파일을 찾을 수 없습니다: {self.conf_path}")
 
         with self._lock:
-            cp = configparser.ConfigParser()
+            import shutil as _shutil
+            bak_path = Path(str(self.conf_path) + ".bak")
+            _shutil.copy2(self.conf_path, bak_path)
+            os.chmod(bak_path, 0o600)
+
+            cp = configparser.ConfigParser(interpolation=None)
+            cp.optionxform = str
             cp.read(str(self.conf_path), encoding="utf-8")
             updated = 0
             for sec in cp.sections():
@@ -97,7 +133,9 @@ class GoogleDriveClient:
             os.chmod(tmp, 0o600)
             os.replace(tmp, self.conf_path)
             self._last_refresh_ts = 0.0
-        return {"updated_remotes": updated}
+            self._cfg_cache_mtime = -1
+            self._cfg_cache_val = None
+        return {"updated_remotes": updated, "backup": str(bak_path)}
 
     def _get_access_token(self, force_refresh: bool = False) -> str:
         """Read valid access_token from rclone.conf, invoking rclone refresh if expired."""
@@ -315,18 +353,96 @@ class GoogleDriveClient:
         )
         return parse_harr_footer_bytes(resp.content, file_size, filename)
 
-    def _collect_descendant_folder_ids(self, root_folder_id: str, drive_id: str = "", max_folders: int = 300) -> list[str]:
-        """BFS subfolder discovery when targeting a specific folder subtree cleanly."""
-        queue = [root_folder_id]
+    def _prefetch_all_folders(self, drive_id: str = "", max_pages: int = 10) -> tuple[dict[str, dict], dict[str, list[str]]]:
+        """Bulk-fetch all folders in a Drive (1-2 API calls) to build path map & child tree without BFS storms."""
+        folders: dict[str, dict] = {}
+        children_map: dict[str, list[str]] = {}
+        pt = None
+        for _ in range(max_pages):
+            params = {
+                "q": "mimeType = 'application/vnd.google-apps.folder' and trashed = false",
+                "includeItemsFromAllDrives": "true",
+                "supportsAllDrives": "true",
+                "pageSize": "1000",
+                "fields": "nextPageToken,files(id,name,parents)",
+            }
+            if drive_id:
+                params["corpora"] = "drive"
+                params["driveId"] = drive_id
+            else:
+                params["corpora"] = "user"
+            if pt:
+                params["pageToken"] = pt
+            try:
+                res = self._request("GET", f"{self.DRIVE_API}/files", params=params, auto_wait_cooldown=True).json()
+            except Exception:
+                break
+            for f in res.get("files", []):
+                fid = f["id"]
+                pid = (f.get("parents") or [""])[0]
+                folders[fid] = {"name": f.get("name", fid), "parent_id": pid}
+                if pid:
+                    children_map.setdefault(pid, []).append(fid)
+            pt = res.get("nextPageToken")
+            if not pt:
+                break
+
+        # Compute full paths in-memory and persist to SQLite cache in a single transaction
+        now = time.time()
+        resolved_cache: dict[str, str] = {}
+
+        def _build_path(fid: str) -> str:
+            if fid in resolved_cache:
+                return resolved_cache[fid]
+            parts = []
+            cur = fid
+            seen = set()
+            while cur and cur not in seen and len(parts) < 16:
+                seen.add(cur)
+                meta = folders.get(cur)
+                if not meta:
+                    break
+                parts.append(meta["name"])
+                cur = meta["parent_id"]
+            full = "/".join(reversed(parts)) if parts else "/"
+            resolved_cache[fid] = full
+            return full
+
+        bulk_rows = []
+        for fid, meta in folders.items():
+            full = _build_path(fid)
+            bulk_rows.append((fid, meta["name"], meta["parent_id"], full, now))
+        if bulk_rows:
+            self.db.set_cached_folders_bulk(bulk_rows)
+        return folders, children_map
+
+    def _collect_descendant_folder_ids(
+        self, root_folder_id: str, drive_id: str = "", max_folders: int = 5000, children_map: dict[str, list[str]] | None = None
+    ) -> list[str]:
+        """Collect all descendant folder IDs using prefetched tree (0 extra API calls) or fallback BFS."""
+        if children_map is not None:
+            queue_ids = [root_folder_id]
+            collected: list[str] = []
+            seen = {root_folder_id}
+            while queue_ids and len(collected) < max_folders:
+                cur = queue_ids.pop(0)
+                collected.append(cur)
+                for ch_id in children_map.get(cur, []):
+                    if ch_id not in seen:
+                        seen.add(ch_id)
+                        queue_ids.append(ch_id)
+            return collected
+
+        queue_ids = [root_folder_id]
         collected = []
-        while queue and len(collected) < max_folders:
-            cur = queue.pop(0)
+        while queue_ids and len(collected) < min(max_folders, 300):
+            cur = queue_ids.pop(0)
             collected.append(cur)
             try:
                 children = self.list_folders(drive_id=drive_id, parent_id=cur)
                 for ch in children:
                     if ch["id"] not in collected:
-                        queue.append(ch["id"])
+                        queue_ids.append(ch["id"])
             except Exception:
                 continue
         return collected
@@ -339,11 +455,17 @@ class GoogleDriveClient:
         max_items: int = 500,
         progress_cb: Callable[[str], None] | None = None,
     ) -> list[dict]:
-        """Search Google Drive (.nsm files) in Personal Drive or Shared Drive with safe rate limiting."""
+        """Search Google Drive (.nsm files) in Personal Drive or Shared Drive with bulk folder prefetch."""
         nsm_rows: list[dict] = []
+        if progress_cb:
+            progress_cb("Google Drive 폴더 트리 벌크 캐싱 중...")
+        _, children_map = self._prefetch_all_folders(drive_id=drive_id)
+
         target_parent_set: set[str] | None = None
         if folder_id and folder_id != "root" and folder_id != drive_id:
-            target_parent_set = set(self._collect_descendant_folder_ids(folder_id, drive_id=drive_id))
+            target_parent_set = set(
+                self._collect_descendant_folder_ids(folder_id, drive_id=drive_id, children_map=children_map)
+            )
 
         pt = None
         while len(nsm_rows) < max_items:
@@ -476,8 +598,39 @@ class GoogleDriveClient:
                     if progress_cb:
                         progress_cb(downloaded, expected_size)
 
-    def upload_recovered_file(self, local_path: Path, target_name: str, parent_id: str) -> dict:
-        """Resumable upload of clean recovered file into the exact Google Drive parent folder, verified via MD5."""
+    def find_existing_file_in_parent(self, parent_id: str, target_name: str, drive_id: str = "") -> dict | None:
+        """Check if a non-trashed file with identical name already exists in target Drive folder."""
+        if not parent_id or not target_name:
+            return None
+        esc_name = target_name.replace("\\", "\\\\").replace("'", "\\'")
+        q = f"'{parent_id}' in parents and name = '{esc_name}' and trashed = false"
+        params = {
+            "q": q,
+            "pageSize": "5",
+            "includeItemsFromAllDrives": "true",
+            "supportsAllDrives": "true",
+            "fields": "files(id,name,size,md5Checksum,parents)",
+        }
+        if drive_id:
+            params["corpora"] = "drive"
+            params["driveId"] = drive_id
+        try:
+            res = self._request("GET", f"{self.DRIVE_API}/files", params=params, auto_wait_cooldown=True).json()
+            files = res.get("files", [])
+            return files[0] if files else None
+        except Exception:
+            return None
+
+    def upload_recovered_file(
+        self,
+        local_path: Path,
+        target_name: str,
+        parent_id: str,
+        *,
+        drive_id: str = "",
+        progress_cb: Callable[[int, int], None] | None = None,
+    ) -> dict:
+        """Resumable upload of clean recovered file into Google Drive folder with duplicate prevention & MD5 verify."""
         file_size = local_path.stat().st_size
         md5_h = hashlib.md5()
         with open(local_path, "rb") as f:
@@ -488,22 +641,47 @@ class GoogleDriveClient:
                 md5_h.update(b)
         local_md5 = md5_h.hexdigest()
 
-        meta = {"name": target_name}
-        if parent_id:
-            meta["parents"] = [parent_id]
+        # Prevent duplicate files in Google Drive folder (skip if exact MD5+size exists; PATCH if broken/stale)
+        existing = self.find_existing_file_in_parent(parent_id, target_name, drive_id=drive_id)
+        existing_id = ""
+        if existing:
+            ex_sz = int(existing.get("size", 0) or 0)
+            ex_md5 = existing.get("md5Checksum", "")
+            if ex_sz == file_size and ex_md5 and ex_md5 == local_md5:
+                if progress_cb:
+                    progress_cb(file_size, file_size)
+                return {**existing, "deduplicated": True}
+            existing_id = existing.get("id", "")
 
-        init_resp = self._request(
-            "POST",
-            self.UPLOAD_API,
-            params={
-                "uploadType": "resumable",
-                "supportsAllDrives": "true",
-                "fields": "id,name,size,md5Checksum,parents",
-            },
-            headers={"X-Upload-Content-Length": str(file_size)},
-            json_body=meta,
-            auto_wait_cooldown=True,
-        )
+        if existing_id:
+            init_resp = self._request(
+                "PATCH",
+                f"{self.UPLOAD_API}/{existing_id}",
+                params={
+                    "uploadType": "resumable",
+                    "supportsAllDrives": "true",
+                    "fields": "id,name,size,md5Checksum,parents",
+                },
+                headers={"X-Upload-Content-Length": str(file_size)},
+                json_body={"name": target_name},
+                auto_wait_cooldown=True,
+            )
+        else:
+            meta: dict = {"name": target_name}
+            if parent_id:
+                meta["parents"] = [parent_id]
+            init_resp = self._request(
+                "POST",
+                self.UPLOAD_API,
+                params={
+                    "uploadType": "resumable",
+                    "supportsAllDrives": "true",
+                    "fields": "id,name,size,md5Checksum,parents",
+                },
+                headers={"X-Upload-Content-Length": str(file_size)},
+                json_body=meta,
+                auto_wait_cooldown=True,
+            )
         upload_url = init_resp.headers["Location"]
 
         chunk_size = 16 * 1024 * 1024  # 16MB aligned (multiple of 256KB)
@@ -517,14 +695,17 @@ class GoogleDriveClient:
                     "Content-Length": str(len(chunk)),
                     "Content-Range": f"bytes {uploaded}-{end_pos}/{file_size}",
                 }
-                # Resumable chunk PUTs do not require bearer header per Drive spec, though allowed
                 r = self._session.put(upload_url, data=chunk, headers=hdrs, timeout=300)
                 if r.status_code in (200, 201):
                     final_json = r.json()
                     uploaded += len(chunk)
+                    if progress_cb:
+                        progress_cb(uploaded, file_size)
                     break
                 elif r.status_code == 308:
                     uploaded += len(chunk)
+                    if progress_cb:
+                        progress_cb(uploaded, file_size)
                 else:
                     r.raise_for_status()
 

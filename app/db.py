@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import json
 import sqlite3
 import threading
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 from app.config import DATA_DIR, get_kst_now_str
 
@@ -14,6 +15,7 @@ from app.config import DATA_DIR, get_kst_now_str
 DEFAULT_SETTINGS: dict[str, Any] = {
     "nas_cleanup_mode": "delete",          # 'delete' | 'quarantine' | 'keep'
     "nas_auto_promote": True,
+    "nas_overwrite_existing": False,       # Protect existing intact files from blind overwrite
     "gdrive_cleanup_mode": "trash",        # 'trash' | 'delete' | 'keep'
     "gdrive_tps_limit": 1.2,
     "gdrive_bwlimit": "10M",
@@ -25,7 +27,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
 
 
 class Database:
-    """Thread-safe SQLite datastore backed by WAL journal mode."""
+    """Thread-safe SQLite datastore backed by WAL journal mode with strict connection closing."""
 
     def __init__(self, db_path: Path | None = None):
         self.db_path = db_path or (DATA_DIR / "recovery_hub.db")
@@ -33,15 +35,20 @@ class Database:
         self._lock = threading.Lock()
         self._init_schema()
 
-    def _connect(self) -> sqlite3.Connection:
+    @contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
         conn = sqlite3.connect(str(self.db_path), timeout=30, check_same_thread=False)
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA synchronous=NORMAL")
-        return conn
+        try:
+            with conn:
+                yield conn
+        finally:
+            conn.close()
 
     def _init_schema(self) -> None:
         with self._lock, self._connect() as conn:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA synchronous=NORMAL")
             conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS settings (
@@ -225,6 +232,31 @@ class Database:
                 (scan_id, source_type, target, drive_id, get_kst_now_str()),
             )
 
+    def update_scan_progress(
+        self,
+        scan_id: str,
+        total_nsm: int = 0,
+        total_bytes: int = 0,
+        recoverable_cnt: int = 0,
+        unrecoverable_cnt: int = 0,
+        summary: dict | None = None,
+    ) -> None:
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                """
+                UPDATE scans SET total_nsm=?, total_bytes=?, recoverable_cnt=?, unrecoverable_cnt=?, summary_json=?
+                WHERE id=? AND status='running'
+                """,
+                (
+                    total_nsm,
+                    total_bytes,
+                    recoverable_cnt,
+                    unrecoverable_cnt,
+                    json.dumps(summary or {}, ensure_ascii=False),
+                    scan_id,
+                ),
+            )
+
     def finish_scan(
         self,
         scan_id: str,
@@ -377,3 +409,41 @@ class Database:
                 "INSERT OR REPLACE INTO gdrive_folder_cache (folder_id, name, parent_id, full_path, updated_ts) VALUES (?, ?, ?, ?, ?)",
                 (folder_id, name, parent_id, full_path, ts),
             )
+
+    def set_cached_folders_bulk(self, rows: list[tuple[str, str, str, str, float]]) -> None:
+        if not rows:
+            return
+        with self._lock, self._connect() as conn:
+            conn.executemany(
+                "INSERT OR REPLACE INTO gdrive_folder_cache (folder_id, name, parent_id, full_path, updated_ts) VALUES (?, ?, ?, ?, ?)",
+                rows,
+            )
+
+    def get_job_items(self, job_id: str, status: str | None = None, limit: int = 20000) -> list[dict]:
+        with self._lock, self._connect() as conn:
+            if status:
+                rows = conn.execute(
+                    "SELECT * FROM job_items WHERE job_id = ? AND status = ? ORDER BY id ASC LIMIT ?",
+                    (job_id, status, limit),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM job_items WHERE job_id = ? ORDER BY id ASC LIMIT ?",
+                    (job_id, limit),
+                ).fetchall()
+            return [dict(r) for r in rows]
+
+    def reconcile_interrupted_on_boot(self) -> dict[str, int]:
+        """Mark any leftover 'running'/'queued' jobs or scans from a prior container restart as failed."""
+        now = get_kst_now_str()
+        msg = "서버 재기동으로 작업이 중단되었습니다. 재시도해 주세요."
+        with self._lock, self._connect() as conn:
+            cur_j = conn.execute(
+                "UPDATE jobs SET status='failed', finished_kst=?, current_stage='interrupted', error=? WHERE status IN ('running', 'queued')",
+                (now, msg),
+            )
+            cur_s = conn.execute(
+                "UPDATE scans SET status='failed', finished_kst=?, error=? WHERE status = 'running'",
+                (now, msg),
+            )
+            return {"jobs_reconciled": cur_j.rowcount, "scans_reconciled": cur_s.rowcount}

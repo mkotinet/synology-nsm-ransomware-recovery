@@ -80,6 +80,21 @@ def _synthesize_office_boilerplate(ext: str, existing_names: set[str]) -> dict[s
     if ext == ".hwpx":
         if "mimetype" not in existing_names:
             files["mimetype"] = b"application/hwp+zip"
+        if "META-INF/container.xml" not in existing_names:
+            hpf = next((n for n in sorted(existing_names) if n.lower().endswith(".hpf")), "Contents/content.hpf")
+            files["META-INF/container.xml"] = (
+                '<?xml version="1.0" encoding="UTF-8" standalone="yes" ?>\n'
+                '<ocf:container xmlns:ocf="urn:oasis:names:tc:opendocument:xmlns:container">'
+                "<ocf:rootfiles>"
+                f'<ocf:rootfile full-path="{hpf}" media-type="application/hwpml-package+xml"/>'
+                "</ocf:rootfiles></ocf:container>"
+            ).encode("utf-8")
+        if "version.xml" not in existing_names:
+            files["version.xml"] = (
+                '<?xml version="1.0" encoding="UTF-8" standalone="yes" ?>\n'
+                '<hv:HCFVersion xmlns:hv="http://www.hancom.co.kr/hwpml/2011/version" '
+                'tagetApplication="WORDPROCESSOR" major="5" minor="1" micro="0" buildNumber="0"/>'
+            ).encode("utf-8")
         return files
 
     if ext in (".docx", ".xlsx", ".pptx"):
@@ -98,24 +113,41 @@ def _synthesize_office_boilerplate(ext: str, existing_names: set[str]) -> dict[s
             ).encode("utf-8")
 
         if "[Content_Types].xml" not in existing_names:
+            exact_ct = {
+                "docprops/core.xml": "application/vnd.openxmlformats-package.core-properties+xml",
+                "docprops/app.xml": "application/vnd.openxmlformats-officedocument.extended-properties+xml",
+                "word/document.xml": "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml",
+                "word/styles.xml": "application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml",
+                "word/settings.xml": "application/vnd.openxmlformats-officedocument.wordprocessingml.settings+xml",
+                "word/numbering.xml": "application/vnd.openxmlformats-officedocument.wordprocessingml.numbering+xml",
+                "word/fonttable.xml": "application/vnd.openxmlformats-officedocument.wordprocessingml.fontTable+xml",
+                "xl/workbook.xml": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml",
+                "xl/sharedstrings.xml": "application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml",
+                "xl/styles.xml": "application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml",
+                "xl/calcchain.xml": "application/vnd.openxmlformats-officedocument.spreadsheetml.calcChain+xml",
+                "ppt/presentation.xml": "application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml",
+                "ppt/presprops.xml": "application/vnd.openxmlformats-officedocument.presentationml.presProps+xml",
+                "ppt/viewprops.xml": "application/vnd.openxmlformats-officedocument.presentationml.viewProps+xml",
+                "ppt/tablestyles.xml": "application/vnd.openxmlformats-officedocument.presentationml.tableStyles+xml",
+            }
             overrides = []
             for name in sorted(existing_names):
                 ln = name.lower()
                 p = "/" + name.lstrip("/")
-                if ln == "word/document.xml":
-                    overrides.append(f'<Override PartName="{p}" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>')
-                elif ln == "xl/workbook.xml":
-                    overrides.append(f'<Override PartName="{p}" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>')
+                if ln in exact_ct:
+                    overrides.append(f'<Override PartName="{p}" ContentType="{exact_ct[ln]}"/>')
                 elif ln.startswith("xl/worksheets/sheet") and ln.endswith(".xml"):
                     overrides.append(f'<Override PartName="{p}" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>')
-                elif ln == "xl/sharedstrings.xml":
-                    overrides.append(f'<Override PartName="{p}" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml"/>')
-                elif ln == "xl/styles.xml":
-                    overrides.append(f'<Override PartName="{p}" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>')
-                elif ln == "ppt/presentation.xml":
-                    overrides.append(f'<Override PartName="{p}" ContentType="application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"/>')
+                elif ln.endswith(".xml") and ("/theme/theme" in ln):
+                    overrides.append(f'<Override PartName="{p}" ContentType="application/vnd.openxmlformats-officedocument.theme+xml"/>')
                 elif ln.startswith("ppt/slides/slide") and ln.endswith(".xml"):
                     overrides.append(f'<Override PartName="{p}" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slide+xml"/>')
+                elif ln.startswith("ppt/slidelayouts/slidelayout") and ln.endswith(".xml"):
+                    overrides.append(f'<Override PartName="{p}" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slideLayout+xml"/>')
+                elif ln.startswith("ppt/slidemasters/slidemaster") and ln.endswith(".xml"):
+                    overrides.append(f'<Override PartName="{p}" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slideMaster+xml"/>')
+                elif ln.startswith("ppt/notesslides/notesslide") and ln.endswith(".xml"):
+                    overrides.append(f'<Override PartName="{p}" ContentType="application/vnd.openxmlformats-officedocument.presentationml.notesSlide+xml"/>')
             ct_xml = (
                 '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
                 '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'

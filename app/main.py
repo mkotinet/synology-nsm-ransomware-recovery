@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import csv
+import io
 import json
 import os
 import shutil
@@ -50,6 +52,7 @@ class NasScanRequest(BaseModel):
     target_path: str = Field(..., min_length=1, max_length=500)
     decode_harr: bool = True
     max_items: int = Field(default=3000, ge=1, le=20000)
+    async_mode: bool = False
 
 
 class GdriveScanRequest(BaseModel):
@@ -68,11 +71,13 @@ class RecoverStartRequest(BaseModel):
     cleanup_mode: str = Field(default="delete", pattern="^(delete|quarantine|trash|keep)$")
     selected_paths: Optional[list[str]] = None
     include_categories: Optional[list[str]] = None
+    only_recoverable: bool = True
 
 
 class SettingsPatchRequest(BaseModel):
     nas_cleanup_mode: Optional[str] = Field(default=None, pattern="^(delete|quarantine|keep)$")
     nas_auto_promote: Optional[bool] = None
+    nas_overwrite_existing: Optional[bool] = None
     gdrive_cleanup_mode: Optional[str] = Field(default=None, pattern="^(trash|delete|keep)$")
     gdrive_tps_limit: Optional[float] = Field(default=None, ge=0.3, le=10.0)
     gdrive_bwlimit: Optional[str] = None
@@ -268,6 +273,12 @@ def create_app(
         if not action_limiter.allow(ip):
             raise HTTPException(status_code=429, detail="요청이 너무 많습니다.")
         try:
+            if body.async_mode:
+                scan_id = worker_inst.enqueue_nas_scan(
+                    body.target_path, decode_harr=body.decode_harr, max_items=body.max_items
+                )
+                db_inst.add_audit("NAS_SCAN_QUEUED", body.target_path, "OK", ip, request.headers.get("user-agent", ""), f"scan={scan_id}")
+                return {"ok": True, "scan_id": scan_id, "async": True}
             scan = worker_inst.scan_nas_sync(body.target_path, decode_harr=body.decode_harr, max_items=body.max_items)
             db_inst.add_audit("NAS_SCAN", body.target_path, "OK", ip, request.headers.get("user-agent", ""), f"nsm={scan.get('total_nsm', 0)}")
             return {"ok": True, "scan": scan}
@@ -347,13 +358,15 @@ def create_app(
         if body.selected_paths:
             sel = set(body.selected_paths)
             items = [it for it in items if it.get("path") in sel or it.get("file_id") in sel]
+        elif body.only_recoverable:
+            items = [it for it in items if (it.get("harr") or {}).get("recoverable")]
 
         if body.include_categories:
             cats = set(body.include_categories)
             items = [it for it in items if (it.get("harr") or {}).get("category") in cats]
 
         if not items:
-            raise HTTPException(status_code=400, detail="복구 대상 파일이 없습니다.")
+            raise HTTPException(status_code=400, detail="복구 가능한 대상 파일이 없습니다.")
 
         job_id = worker_inst.enqueue_recovery_job(
             body.source_type,
@@ -389,6 +402,82 @@ def create_app(
         worker_inst.cancel_job(job_id)
         db_inst.add_audit("JOB_CANCELLED", job_id, "OK", get_client_ip(request), request.headers.get("user-agent", ""))
         return {"ok": True}
+
+    @app.get("/api/jobs/{job_id}/export.csv")
+    def export_job_csv(job_id: str, _sess: dict = Depends(require_auth)):
+        jb = db_inst.get_job(job_id, item_limit=1)
+        if not jb:
+            raise HTTPException(status_code=404, detail="작업을 찾을 수 없습니다.")
+        items = db_inst.get_job_items(job_id)
+        buf = io.StringIO()
+        buf.write("\ufeff")  # UTF-8 BOM for Excel Korean compatibility
+        writer = csv.writer(buf)
+        writer.writerow([
+            "source_path", "orig_name", "category", "orig_size", "enc_len",
+            "status", "method", "verify_detail", "promoted", "cleaned", "error", "updated_kst",
+        ])
+        for it in items:
+            writer.writerow([
+                it.get("source_path", ""),
+                it.get("orig_name", ""),
+                it.get("category", ""),
+                it.get("orig_size", 0),
+                it.get("enc_len", 0),
+                it.get("status", ""),
+                it.get("method", ""),
+                it.get("verify_detail", ""),
+                "Y" if it.get("promoted") else "N",
+                "Y" if it.get("cleaned") else "N",
+                it.get("error", ""),
+                it.get("updated_kst", ""),
+            ])
+        safe_id = "".join(c for c in job_id if c.isalnum() or c in ("_", "-")) or "job"
+        return Response(
+            content=buf.getvalue().encode("utf-8"),
+            media_type="text/csv; charset=utf-8",
+            headers={
+                "Content-Disposition": f'attachment; filename="nsm_{safe_id}.csv"',
+                "Cache-Control": "no-cache, no-store, must-revalidate",
+            },
+        )
+
+    @app.post("/api/jobs/{job_id}/retry-failed")
+    def retry_failed_job(job_id: str, request: Request, _sess: dict = Depends(require_auth)):
+        ip = get_client_ip(request)
+        if not action_limiter.allow(ip):
+            raise HTTPException(status_code=429, detail="요청이 너무 많습니다.")
+        jb = db_inst.get_job(job_id, item_limit=1)
+        if not jb:
+            raise HTTPException(status_code=404, detail="작업을 찾을 수 없습니다.")
+        failed = db_inst.get_job_items(job_id, status="failed")
+        if not failed:
+            raise HTTPException(status_code=400, detail="재시도할 실패 항목이 없습니다.")
+        src_type = jb.get("source_type", "nas")
+        drive_id = jb.get("drive_id", "")
+        retry_items = []
+        for f in failed:
+            if src_type == "nas":
+                retry_items.append({"source_type": "nas", "path": f["source_path"], "name": os.path.basename(f["source_path"])})
+            else:
+                retry_items.append({
+                    "source_type": "gdrive",
+                    "file_id": f.get("file_id", ""),
+                    "drive_id": drive_id,
+                    "parent_id": f.get("parent_id", ""),
+                    "name": os.path.basename(f.get("source_path") or f.get("orig_name") or ""),
+                    "path": f.get("source_path", ""),
+                    "size": int(f.get("orig_size", 0) or 0) + 128,
+                })
+        new_id = worker_inst.enqueue_recovery_job(
+            src_type,
+            f"재시도({job_id}): {jb.get('target', '')}",
+            retry_items,
+            drive_id=drive_id,
+            mode=jb.get("mode", "recover_promote"),
+            cleanup_mode=jb.get("cleanup_mode", "keep"),
+        )
+        db_inst.add_audit("JOB_RETRY_FAILED", job_id, "OK", ip, request.headers.get("user-agent", ""), f"new_job={new_id}, count={len(retry_items)}")
+        return {"ok": True, "job_id": new_id, "queued_items": len(retry_items)}
 
     # --- 7) Settings, Google OAuth Upgrade & Audit Logs ---
     @app.get("/api/settings")

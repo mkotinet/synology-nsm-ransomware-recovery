@@ -213,6 +213,44 @@ class TestHarrAndEngines(unittest.TestCase):
         self.assertTrue(ver["ok"])
         self.assertGreater(ver["duration"], 2.0)
 
+    def test_co64_promotion_past_4gb(self):
+        from app.engines.video_engine import _box, _make_stco, _shift_stco_box, _parse_trak_timing_and_stco
+        near_4gb = 0xFFFFFF00
+        stbl = _box(b"stbl", _make_stco([1024, near_4gb]))
+        trak = _box(b"trak", _box(b"mdia", _box(b"minf", stbl)))
+        shifted = _shift_stco_box(trak, 512)
+        self.assertIn(b"co64", shifted)
+        parsed = _parse_trak_timing_and_stco(shifted)
+        self.assertEqual(parsed["stco"], [1536, near_4gb + 512])
+
+    def test_non_jpeg_harr_and_case_insensitive_eadir(self):
+        try:
+            from PIL import Image
+        except ImportError:
+            self.skipTest("Pillow not installed in this Python runtime")
+
+        # 1) Non-JPEG (.png) > enc_len should NOT be marked recoverable without @eaDir
+        png_nsm = self.tmp / "screen.nsm"
+        png_nsm.write_bytes(make_harr_nsm(b"\x89PNG" + (b"X" * 8000), "png", enc_len=4096))
+        harr_png = parse_harr_footer_file(png_nsm)
+        self.assertEqual(harr_png.category, "image")
+        self.assertFalse(harr_png.recoverable)
+
+        # 2) Uppercase .JPG inside @eaDir matched case-insensitively on Linux filesystems
+        photo_dir = self.tmp / "upper_photos"
+        eadir = photo_dir / "@eaDir" / "CAM_001.JPG"
+        eadir.mkdir(parents=True, exist_ok=True)
+        Image.new("RGB", (320, 240), color=(20, 180, 90)).save(eadir / "SYNOPHOTO_THUMB_XL.jpg", format="JPEG")
+
+        small_nsm = photo_dir / "CAM_001.nsm"
+        small_nsm.write_bytes(make_harr_nsm(b"SMALL" * 100, "JPG", enc_len=4096))
+        harr_small = parse_harr_footer_file(small_nsm)
+        out_jpg = self.tmp / "out_cam.jpg"
+        method, ver = recover_and_verify_file(str(small_nsm), str(out_jpg), harr_small)
+        self.assertIn("synology_eadir_thumb", method)
+        self.assertTrue(ver["ok"])
+        self.assertEqual((ver["width"], ver["height"]), (320, 240))
+
 
 if __name__ == "__main__":
     unittest.main()

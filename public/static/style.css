@@ -206,6 +206,20 @@ body.zen-fullscreen .app-shell { max-width: none; width: 100vw; min-height: 100v
 }
 .pill-btn.active { background: var(--accent-bg); color: var(--accent); border-color: var(--accent); }
 
+.table-toolbar {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 10px;
+}
+.toolbar-search { flex: 2; min-width: 180px; min-height: 40px !important; padding: 8px 12px !important; }
+.toolbar-select { flex: 1; min-width: 140px; max-width: 210px; min-height: 40px !important; padding: 8px 10px !important; }
+.selected-pill {
+  background: var(--accent-bg); color: var(--accent); border: 1px solid var(--accent);
+  border-radius: 999px; padding: 6px 12px; font-size: 0.78rem; font-weight: 700; white-space: nowrap;
+}
+.pagination-bar {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  margin-top: 10px; padding-top: 8px; border-top: 1px solid var(--border);
+}
+
 /* Tables & Badges */
 .table-wrap { overflow-x: auto; border: 1px solid var(--border); border-radius: 10px; }
 .data-table { width: 100%; border-collapse: collapse; font-size: 0.8rem; text-align: left; }

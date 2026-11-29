@@ -8,22 +8,61 @@ import shutil
 from pathlib import Path
 
 
-def find_synology_eadir_thumb(nsm_path: str, orig_name: str) -> Path | None:
-    """Locate Synology Photos @eaDir high-res thumbnail if it survived outside encryption."""
-    from PIL import Image
+def find_synology_eadir_thumb(nsm_path: str, orig_name: str, verify_pixels: bool = True) -> Path | None:
+    """Locate Synology Photos @eaDir high-res thumbnail if it survived outside encryption.
 
+    Supports case-insensitive directory matching on Linux Synology filesystems (e.g. .JPG vs .jpg).
+    """
     p = Path(nsm_path)
     parent = p.parent
-    candidates = [
-        parent / "@eaDir" / orig_name / "SYNOPHOTO_THUMB_XL.jpg",
-        parent / "@eaDir" / orig_name / "SYNOPHOTO_THUMB_B.jpg",
-        parent / "@eaDir" / p.name / "SYNOPHOTO_THUMB_XL.jpg",
-    ]
-    for c in candidates:
-        if c.is_file() and c.stat().st_size > 2048:
+    eadir_root = parent / "@eaDir"
+    if not eadir_root.is_dir():
+        return None
+
+    thumb_names = ("SYNOPHOTO_THUMB_XL.jpg", "SYNOPHOTO_THUMB_B.jpg", "SYNOPHOTO_THUMB_M.jpg")
+    candidate_dirs: list[Path] = []
+    seen_dirs: set[str] = set()
+
+    for direct in (eadir_root / orig_name, eadir_root / p.name):
+        if direct.is_dir():
+            s = str(direct)
+            if s not in seen_dirs:
+                seen_dirs.add(s)
+                candidate_dirs.append(direct)
+
+    # Case-insensitive fallback scan inside @eaDir (handles .JPG/.JPEG/.PNG case mismatch on Linux)
+    if not candidate_dirs:
+        target_lowers = {orig_name.lower(), p.name.lower(), p.stem.lower()}
+        orig_stem_lower = Path(orig_name).stem.lower()
+        try:
+            with os.scandir(eadir_root) as it:
+                for ent in it:
+                    if not ent.is_dir(follow_symlinks=False):
+                        continue
+                    el = ent.name.lower()
+                    if el in target_lowers or Path(ent.name).stem.lower() == orig_stem_lower:
+                        if ent.path not in seen_dirs:
+                            seen_dirs.add(ent.path)
+                            candidate_dirs.append(Path(ent.path))
+        except OSError:
+            pass
+
+    for cdir in candidate_dirs:
+        for tname in thumb_names:
+            c = cdir / tname
+            if not c.is_file():
+                continue
             try:
-                with Image.open(c) as im:
-                    im.load()
+                if c.stat().st_size <= 512:
+                    continue
+                if verify_pixels:
+                    from PIL import Image
+                    with Image.open(c) as im:
+                        im.load()
+                else:
+                    with open(c, "rb") as f:
+                        if f.read(2) != b"\xff\xd8":
+                            continue
                 return c
             except Exception:
                 continue
@@ -125,29 +164,28 @@ def recover_and_verify_image(
         eoi_idx = tail_scan.rfind(b"\xff\xd9")
         scan_body = tail_scan[:eoi_idx + 2] if eoi_idx != -1 else (tail_scan + b"\xff\xd9")
 
-        # Build candidate scan bodies:
-        # 1) If SOS header (FF DA) sits intact inside tail_scan (e.g. small enc_len or large EXIF), jump right past it!
-        candidates_body: list[tuple[bytes, str]] = []
+        # Build candidate scan body start offsets (memoryview avoids duplicating full image buffers)
+        candidate_offsets: list[tuple[int, str]] = []
         sos_pos = scan_body[:32768].find(b"\xff\xda")
         if sos_pos != -1 and sos_pos + 4 <= len(scan_body):
             sos_len = int.from_bytes(scan_body[sos_pos + 2:sos_pos + 4], "big")
             if 4 <= sos_len <= 64 and sos_pos + 2 + sos_len < len(scan_body):
-                candidates_body.append((scan_body[sos_pos + 2 + sos_len:], "sos_aligned"))
+                candidate_offsets.append((sos_pos + 2 + sos_len, "sos_aligned"))
 
-        # 2) If JPEG restart markers exist (FF D0..D7), jump to first restart marker for clean MCU alignment
         rst_match = re.search(b"\xff[\xd0-\xd7]", scan_body[:65536])
         if rst_match:
-            candidates_body.append((scan_body[rst_match.end():], "rst_aligned"))
+            candidate_offsets.append((rst_match.end(), "rst_aligned"))
 
-        candidates_body.append((scan_body, "raw_splice"))
+        candidate_offsets.append((0, "raw_splice"))
+        scan_mv = memoryview(scan_body)
 
         headers = _find_sibling_jpeg_headers(src_nsm_path, sibling_bytes=sibling_head_bytes)
         for sib_name, hdr in headers:
-            for candidate_body, tag in candidates_body:
+            for start_off, tag in candidate_offsets:
                 try:
                     with open(out_path, "wb") as dst:
                         dst.write(hdr)
-                        dst.write(candidate_body)
+                        dst.write(scan_mv[start_off:])
                     ver = verify_image_file(out_path)
                     if ver.get("ok"):
                         return f"jpeg_header_transplant({tag}, sib={sib_name})", ver
