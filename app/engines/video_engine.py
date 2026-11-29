@@ -1114,7 +1114,7 @@ def verify_video_file(fpath: str) -> dict:
     if dur <= 0 or not streams:
         return {"ok": False, "detail": f"Invalid duration={dur} or streams={len(streams)}"}
 
-    pts = [0.0, max(1.0, dur * 0.5), max(1.0, dur - 5.0)]
+    pts = [0.0, max(0.0, dur * 0.5), max(0.0, dur - min(5.0, dur * 0.25))]
     all_ok = True
     warns = []
     for label, ss in zip(["start", "mid", "tail"], pts):
@@ -1125,7 +1125,8 @@ def verify_video_file(fpath: str) -> dict:
         dr = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
         if dr.returncode != 0:
             all_ok = False
-            warns.append(f"{label}:rc={dr.returncode}")
+            err_hint = dr.stderr.strip().splitlines()[0][:60] if dr.stderr.strip() else ""
+            warns.append(f"{label}:rc={dr.returncode}" + (f"({err_hint})" if err_hint else ""))
     vs = next((s for s in streams if s.get("codec_type") == "video"), {})
     detail = f"ffprobe {len(streams)} streams ({vs.get('codec_name')} {vs.get('width')}x{vs.get('height')} dur={dur:.1f}s), 3pt decode={'OK' if all_ok else ','.join(warns)}"
     return {"ok": all_ok, "duration": round(dur, 2), "streams": streams, "detail": detail}

@@ -87,20 +87,38 @@ class TestHarrAndEngines(unittest.TestCase):
             self.assertIn("Sheet1", zout.read("xl/workbook.xml").decode("utf-8"))
 
     def test_mp3_frame_resync(self):
-        # Construct valid MPEG-1 Layer III 128kbps 44100Hz frames (417 bytes each) past 4096 bytes
-        # Header: 0xFF 0xFB 0x90 0x00 -> sync=FFF, MPEG1(3), L3(1), 128k(9), 44100(0), pad=0 -> len=417
-        frame = b"\xff\xfb\x90\x00" + (b"\x11" * 413)
-        raw_mp3 = (b"\x00" * 4500) + (frame * 30)
-        nsm_path = self.tmp / "song.nsm"
-        nsm_path.write_bytes(make_harr_nsm(raw_mp3, "mp3", enc_len=4096))
-        harr = parse_harr_footer_file(nsm_path)
-        self.assertTrue(harr.recoverable)
-
         if shutil.which("ffmpeg") and shutil.which("ffprobe"):
+            orig_mp3 = self.tmp / "orig_song.mp3"
+            subprocess.run(
+                [
+                    "ffmpeg", "-y", "-v", "error",
+                    "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100",
+                    "-t", "3.0", "-b:a", "128k", str(orig_mp3),
+                ],
+                check=True,
+            )
+            nsm_path = self.tmp / "song.nsm"
+            nsm_path.write_bytes(make_harr_nsm(orig_mp3.read_bytes(), "mp3", enc_len=4096))
+            harr = parse_harr_footer_file(nsm_path)
+            self.assertTrue(harr.recoverable)
             out_mp3 = self.tmp / "song.mp3"
             method, verify = recover_and_verify_file(str(nsm_path), str(out_mp3), harr)
             self.assertIn("mp3_frame_resync", method)
             self.assertTrue(verify["ok"])
+            self.assertGreater(verify["duration"], 1.5)
+        else:
+            # Construct valid MPEG-1 Layer III 128kbps 44100Hz frame headers past 4096 bytes
+            from app.engines.audio_engine import _recover_mp3
+            frame = b"\xff\xfb\x90\x00" + (b"\x11" * 413)
+            raw_mp3 = (b"\x00" * 4500) + (frame * 30)
+            nsm_path = self.tmp / "song.nsm"
+            nsm_path.write_bytes(make_harr_nsm(raw_mp3, "mp3", enc_len=4096))
+            harr = parse_harr_footer_file(nsm_path)
+            self.assertTrue(harr.recoverable)
+            out_mp3 = self.tmp / "song.mp3"
+            method = _recover_mp3(str(nsm_path), str(out_mp3), harr.orig_size, harr.enc_len)
+            self.assertIn("mp3_frame_resync", method)
+            self.assertTrue(out_mp3.exists() and out_mp3.stat().st_size >= 417 * 20)
 
     def test_pdf_carving_and_pypdf(self):
         try:
@@ -178,7 +196,8 @@ class TestHarrAndEngines(unittest.TestCase):
                 "ffmpeg", "-y", "-v", "error",
                 "-f", "lavfi", "-i", "testsrc=size=320x240:rate=24",
                 "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100",
-                "-t", "2.0", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac",
+                "-t", "4.0", "-c:v", "libx264", "-g", "24", "-keyint_min", "24",
+                "-pix_fmt", "yuv420p", "-c:a", "aac",
                 str(vid_orig),
             ],
             check=True,
@@ -192,7 +211,7 @@ class TestHarrAndEngines(unittest.TestCase):
         method, ver = recover_and_verify_file(str(nsm_vid), str(out_vid), harr)
         self.assertIn("tail_moov", method)
         self.assertTrue(ver["ok"])
-        self.assertGreater(ver["duration"], 1.5)
+        self.assertGreater(ver["duration"], 2.0)
 
 
 if __name__ == "__main__":
