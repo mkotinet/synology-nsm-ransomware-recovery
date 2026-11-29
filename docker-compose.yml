@@ -23,7 +23,7 @@ services:
       - /volume1:/nas/volume1:rw
       - /volume2:/nas/volume2:rw
       - /volume2/docker/rclone:/config/rclone:rw
-      - /volume2/docker/nsm-recovery-hub/data:/app/data:rw
+      - nsm_recovery_hub_data:/app/data:rw
     healthcheck:
       test: ["CMD-SHELL", "python3 -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8099/api/healthz', timeout=3)\""]
       interval: 30s
@@ -58,6 +58,10 @@ services:
     networks:
       - default
       - npm_default
+
+volumes:
+  nsm_recovery_hub_data:
+    name: nsm_recovery_hub_data
 
 networks:
   default:
