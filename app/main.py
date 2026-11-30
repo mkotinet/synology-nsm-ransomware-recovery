@@ -24,7 +24,7 @@ from app.auth import (
     issue_session_token,
     verify_admin_credentials,
 )
-from app.config import APP_PORT, BASE_DIR, PUBLIC_DIR, get_kst_date_str, get_kst_now_str
+from app.config import APP_PORT, BASE_DIR, PUBLIC_DIR, get_kst_date_str, get_kst_now_str, resolve_nas_path
 from app.db import Database
 from app.gdrive_client import GoogleDriveClient, RateLimitCooldownError
 from app.icons import ensure_pwa_icons
@@ -60,6 +60,7 @@ class GdriveScanRequest(BaseModel):
     folder_id: str = ""
     folder_name: str = "/"
     peek_harr: bool = True
+    max_items: int = Field(default=500, ge=1, le=20000)
 
 
 class RecoverStartRequest(BaseModel):
@@ -319,6 +320,7 @@ def create_app(
             folder_id=body.folder_id,
             folder_name=body.folder_name,
             peek_harr=body.peek_harr,
+            max_items=body.max_items,
         )
         db_inst.add_audit("GDRIVE_SCAN_QUEUED", f"{body.drive_id or 'personal'}:{body.folder_name}", "OK", ip, request.headers.get("user-agent", ""))
         return {"ok": True, "scan_id": scan_id}
@@ -365,8 +367,23 @@ def create_app(
             cats = set(body.include_categories)
             items = [it for it in items if (it.get("harr") or {}).get("category") in cats]
 
+        skipped_already_done = 0
+        if body.source_type == "nas":
+            existing_items = []
+            for it in items:
+                if resolve_nas_path(it.get("path", "")).is_file():
+                    existing_items.append(it)
+                else:
+                    skipped_already_done += 1
+            items = existing_items
+
         if not items:
-            raise HTTPException(status_code=400, detail="복구 가능한 대상 파일이 없습니다.")
+            msg = (
+                f"선택한 {skipped_already_done}개 항목의 원본 .nsm 파일이 이미 복구·정리되어 남은 작업이 없습니다."
+                if skipped_already_done > 0
+                else "복구 가능한 대상 파일이 없습니다."
+            )
+            raise HTTPException(status_code=400, detail=msg)
 
         job_id = worker_inst.enqueue_recovery_job(
             body.source_type,
@@ -382,17 +399,18 @@ def create_app(
             "OK",
             ip,
             request.headers.get("user-agent", ""),
-            f"job={job_id}, count={len(items)}, mode={body.mode}, cleanup={body.cleanup_mode}",
+            f"job={job_id}, count={len(items)}, skipped={skipped_already_done}, mode={body.mode}, cleanup={body.cleanup_mode}",
         )
-        return {"ok": True, "job_id": job_id, "queued_items": len(items)}
+        return {"ok": True, "job_id": job_id, "queued_items": len(items), "skipped_already_done": skipped_already_done}
 
     @app.get("/api/jobs")
     def list_jobs(_sess: dict = Depends(require_auth)):
         return {"ok": True, "jobs": db_inst.list_jobs(limit=30)}
 
     @app.get("/api/jobs/{job_id}")
-    def get_job(job_id: str, _sess: dict = Depends(require_auth)):
-        jb = db_inst.get_job(job_id)
+    def get_job(job_id: str, status: Optional[str] = None, limit: int = 1000, _sess: dict = Depends(require_auth)):
+        clamped_limit = max(1, min(limit, 5000))
+        jb = db_inst.get_job(job_id, item_limit=clamped_limit, item_status=status)
         if not jb:
             raise HTTPException(status_code=404, detail="작업을 찾을 수 없습니다.")
         return {"ok": True, "job": jb}
@@ -454,20 +472,54 @@ def create_app(
             raise HTTPException(status_code=400, detail="재시도할 실패 항목이 없습니다.")
         src_type = jb.get("source_type", "nas")
         drive_id = jb.get("drive_id", "")
+        skipped_missing = 0
         retry_items = []
         for f in failed:
+            err_txt = f.get("error") or ""
+            if "원본 .nsm 파일을 찾을 수 없습니다" in err_txt:
+                skipped_missing += 1
+                continue
+            harr_hint = {
+                "orig_ext": os.path.splitext(f.get("orig_name", ""))[1].lower(),
+                "category": f.get("category", "other"),
+                "orig_size": int(f.get("orig_size") or 0),
+                "enc_len": int(f.get("enc_len") or 0),
+            }
             if src_type == "nas":
-                retry_items.append({"source_type": "nas", "path": f["source_path"], "name": os.path.basename(f["source_path"])})
+                if not resolve_nas_path(f.get("source_path", "")).is_file():
+                    skipped_missing += 1
+                    continue
+                retry_items.append({
+                    "source_type": "nas",
+                    "path": f["source_path"],
+                    "name": os.path.basename(f["source_path"]),
+                    "harr": harr_hint,
+                })
             else:
+                fid = f.get("file_id", "")
+                nsm_sz = int(f.get("nsm_size") or 0)
+                if nsm_sz <= 0 and fid:
+                    nsm_sz = gdrive_inst.get_file_size(fid)
+                if nsm_sz <= 0:
+                    skipped_missing += 1
+                    continue
                 retry_items.append({
                     "source_type": "gdrive",
-                    "file_id": f.get("file_id", ""),
+                    "file_id": fid,
                     "drive_id": drive_id,
                     "parent_id": f.get("parent_id", ""),
                     "name": os.path.basename(f.get("source_path") or f.get("orig_name") or ""),
                     "path": f.get("source_path", ""),
-                    "size": int(f.get("orig_size", 0) or 0) + 128,
+                    "size": nsm_sz,
+                    "harr": harr_hint,
                 })
+
+        if not retry_items:
+            raise HTTPException(
+                status_code=400,
+                detail=f"재시도 가능한 항목이 없습니다 (원본 .nsm 누락·삭제 {skipped_missing}건 제외됨).",
+            )
+
         new_id = worker_inst.enqueue_recovery_job(
             src_type,
             f"재시도({job_id}): {jb.get('target', '')}",
@@ -476,8 +528,15 @@ def create_app(
             mode=jb.get("mode", "recover_promote"),
             cleanup_mode=jb.get("cleanup_mode", "keep"),
         )
-        db_inst.add_audit("JOB_RETRY_FAILED", job_id, "OK", ip, request.headers.get("user-agent", ""), f"new_job={new_id}, count={len(retry_items)}")
-        return {"ok": True, "job_id": new_id, "queued_items": len(retry_items)}
+        db_inst.add_audit(
+            "JOB_RETRY_FAILED",
+            job_id,
+            "OK",
+            ip,
+            request.headers.get("user-agent", ""),
+            f"new_job={new_id}, count={len(retry_items)}, skipped_missing={skipped_missing}",
+        )
+        return {"ok": True, "job_id": new_id, "queued_items": len(retry_items), "skipped_missing": skipped_missing}
 
     # --- 7) Settings, Google OAuth Upgrade & Audit Logs ---
     @app.get("/api/settings")

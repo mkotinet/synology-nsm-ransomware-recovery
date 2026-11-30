@@ -25,6 +25,14 @@ KNOWN_RECOVERABLE_EXTS = (
 )
 
 
+class UnrecoverableFormatError(ValueError):
+    """데이터 영역이 암호화 구간 안에 갇혀 있거나 필수 복구 메타데이터가 소실되어 복구 불가능한 경우 발생"""
+
+
+class JobCancelledError(RuntimeError):
+    """사용자가 실행 중인 작업을 취소했을 때 즉시 중단하기 위한 예외"""
+
+
 @dataclass
 class HarrInfo:
     """Parsed metadata from an NSM (HARR) encrypted file footer."""

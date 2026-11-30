@@ -125,6 +125,7 @@ class Database:
                     orig_name TEXT NOT NULL,
                     category TEXT NOT NULL,
                     orig_size INTEGER DEFAULT 0,
+                    nsm_size INTEGER DEFAULT 0,
                     enc_len INTEGER DEFAULT 0,
                     status TEXT NOT NULL,          -- 'ok' | 'unrecoverable' | 'failed'
                     method TEXT DEFAULT '',
@@ -145,6 +146,9 @@ class Database:
                 );
                 """
             )
+            cols = {r[1] for r in conn.execute("PRAGMA table_info(job_items)").fetchall()}
+            if "nsm_size" not in cols:
+                conn.execute("ALTER TABLE job_items ADD COLUMN nsm_size INTEGER DEFAULT 0")
             now = get_kst_now_str()
             for k, v in DEFAULT_SETTINGS.items():
                 conn.execute(
@@ -354,8 +358,8 @@ class Database:
                 """
                 INSERT INTO job_items (
                     job_id, source_path, file_id, parent_id, orig_name, category,
-                    orig_size, enc_len, status, method, verify_detail, promoted, cleaned, error, updated_kst
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    orig_size, nsm_size, enc_len, status, method, verify_detail, promoted, cleaned, error, updated_kst
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     job_id,
@@ -365,6 +369,7 @@ class Database:
                     item.get("orig_name", ""),
                     item.get("category", "other"),
                     int(item.get("orig_size", 0) or 0),
+                    int(item.get("nsm_size", 0) or 0),
                     int(item.get("enc_len", 0) or 0),
                     item.get("status", "failed"),
                     item.get("method", ""),
@@ -381,16 +386,22 @@ class Database:
             rows = conn.execute("SELECT * FROM jobs ORDER BY rowid DESC LIMIT ?", (limit,)).fetchall()
             return [dict(r) for r in rows]
 
-    def get_job(self, job_id: str, item_limit: int = 500) -> dict | None:
+    def get_job(self, job_id: str, item_limit: int = 1000, item_status: str | None = None) -> dict | None:
         with self._lock, self._connect() as conn:
             row = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
             if not row:
                 return None
             d = dict(row)
-            items = conn.execute(
-                "SELECT * FROM job_items WHERE job_id = ? ORDER BY id DESC LIMIT ?",
-                (job_id, item_limit),
-            ).fetchall()
+            if item_status in ("ok", "failed", "unrecoverable"):
+                items = conn.execute(
+                    "SELECT * FROM job_items WHERE job_id = ? AND status = ? ORDER BY id DESC LIMIT ?",
+                    (job_id, item_status, item_limit),
+                ).fetchall()
+            else:
+                items = conn.execute(
+                    "SELECT * FROM job_items WHERE job_id = ? ORDER BY id DESC LIMIT ?",
+                    (job_id, item_limit),
+                ).fetchall()
             d["items"] = [dict(i) for i in items]
             return d
 

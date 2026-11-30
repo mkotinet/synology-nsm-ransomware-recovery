@@ -6,6 +6,9 @@ import os
 import re
 import shutil
 from pathlib import Path
+from typing import Callable
+
+from ..harr import JobCancelledError, UnrecoverableFormatError
 
 
 def find_synology_eadir_thumb(nsm_path: str, orig_name: str, verify_pixels: bool = True) -> Path | None:
@@ -145,6 +148,49 @@ def verify_image_file(fpath: str) -> dict:
     }
 
 
+def _carve_self_contained_jpeg(scan_body: bytes) -> bytes | None:
+    """EXIF/XMP/ICC 블록이 enc_len을 넘어 DQT/SOF/DHT/SOS 테이블이 온전한 단독 JPEG을 형제 파일 없이 카빙한다."""
+    limit = min(len(scan_body), 512 * 1024)
+    # DQT(FF DB), SOF0/1/2(FF C0..C2), DHT(FF C4) 마커 시작 후보 탐색
+    pos = 0
+    while True:
+        idx = scan_body.find(b"\xff", pos, limit - 4)
+        if idx == -1:
+            break
+        mk = scan_body[idx + 1]
+        if mk in (0xDB, 0xC0, 0xC1, 0xC2, 0xC4, 0xDD, 0xE0, 0xE1, 0xE2, 0xED, 0xEE):
+            cur = idx
+            has_dqt = False
+            has_sof = False
+            has_sos = False
+            steps = 0
+            while cur + 4 <= limit and steps < 64:
+                if scan_body[cur] != 0xFF:
+                    break
+                cmk = scan_body[cur + 1]
+                if cmk == 0xDA:  # Start of Scan (SOS)
+                    has_sos = True
+                    break
+                if cmk in (0x00, 0xFF, 0xD8, 0xD9):
+                    break
+                if cmk == 0xDB:
+                    has_dqt = True
+                elif cmk in (0xC0, 0xC1, 0xC2):
+                    has_sof = True
+                if 0xD0 <= cmk <= 0xD7:
+                    cur += 2
+                else:
+                    seg_len = int.from_bytes(scan_body[cur + 2:cur + 4], "big")
+                    if seg_len < 2 or cur + 2 + seg_len >= len(scan_body):
+                        break
+                    cur += 2 + seg_len
+                steps += 1
+            if has_sos and has_dqt and has_sof:
+                return b"\xff\xd8" + scan_body[idx:]
+        pos = idx + 1
+    return None
+
+
 def recover_and_verify_image(
     src_nsm_path: str,
     out_path: str,
@@ -153,8 +199,12 @@ def recover_and_verify_image(
     orig_ext: str,
     orig_name: str,
     sibling_head_bytes: bytes | None = None,
+    cancel_check: Callable[[], bool] | None = None,
 ) -> tuple[str, dict]:
-    """Recover encrypted image via sibling JPEG header transplant or Synology @eaDir XL fallback."""
+    """Recover encrypted image via self-contained JPEG carving, sibling header transplant, or Synology @eaDir XL fallback."""
+    if cancel_check and cancel_check():
+        raise JobCancelledError("사용자에 의해 작업이 취소되었습니다.")
+
     ext = orig_ext.lower()
     if ext in (".jpg", ".jpeg") and orig_size > enc_len:
         with open(src_nsm_path, "rb") as f:
@@ -163,6 +213,18 @@ def recover_and_verify_image(
 
         eoi_idx = tail_scan.rfind(b"\xff\xd9")
         scan_body = tail_scan[:eoi_idx + 2] if eoi_idx != -1 else (tail_scan + b"\xff\xd9")
+
+        # 1. 형제 파일 없는 대용량 EXIF/ICC 단독 JPEG 마커 체인 카빙 우선 시도
+        self_carved = _carve_self_contained_jpeg(scan_body)
+        if self_carved:
+            try:
+                with open(out_path, "wb") as dst:
+                    dst.write(self_carved)
+                ver = verify_image_file(out_path)
+                if ver.get("ok"):
+                    return "jpeg_self_contained_carve", ver
+            except Exception:
+                pass
 
         # Build candidate scan body start offsets (memoryview avoids duplicating full image buffers)
         candidate_offsets: list[tuple[int, str]] = []
@@ -181,6 +243,8 @@ def recover_and_verify_image(
 
         headers = _find_sibling_jpeg_headers(src_nsm_path, sibling_bytes=sibling_head_bytes)
         for sib_name, hdr in headers:
+            if cancel_check and cancel_check():
+                raise JobCancelledError("사용자에 의해 작업이 취소되었습니다.")
             for start_off, tag in candidate_offsets:
                 try:
                     with open(out_path, "wb") as dst:
@@ -200,4 +264,4 @@ def recover_and_verify_image(
         if ver.get("ok"):
             return f"synology_eadir_thumb({thumb.name})", ver
 
-    raise RuntimeError("No intact sibling JPEG header or surviving @eaDir thumbnail available for image reconstruction")
+    raise UnrecoverableFormatError("No self-contained JPEG markers, intact sibling header, or @eaDir thumbnail available")

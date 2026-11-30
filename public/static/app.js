@@ -1,5 +1,5 @@
 /* ==========================================================================
-   NSM Recovery Hub v2.1.0 — Strict CSP Frontend Controller
+   NSM Recovery Hub v2.2.0 — Strict CSP Frontend Controller
    ========================================================================== */
 (() => {
   'use strict';
@@ -45,7 +45,7 @@
     return `${(n / Math.pow(1024, idx)).toFixed(idx >= 2 ? 2 : 0)} ${units[idx]}`;
   }
 
-  const CLIENT_VERSION = document.querySelector('meta[name="app-version"]')?.getAttribute('content') || '2.1.0';
+  const CLIENT_VERSION = document.querySelector('meta[name="app-version"]')?.getAttribute('content') || '2.2.0';
   const PAGE_SIZE = 100;
   const $ = (id) => document.getElementById(id);
 
@@ -74,6 +74,7 @@
     gdriveFolderLabel: '전체 드라이브 (.nsm 검색)',
     gdriveFolderStack: [],
     activeModalJobId: null,
+    activeModalStatus: 'all',
     lastActiveJobId: null,
     lastActiveJobStatus: null,
   };
@@ -372,9 +373,10 @@
     btn.disabled = true;
     btn.textContent = '⏳ 스캔 요청 중...';
     try {
+      const maxItems = Number($('nasMaxItemsSelect')?.value || 3000);
       const res = await apiFetch('/api/nas/scan', {
         method: 'POST',
-        body: { target_path: target, decode_harr: true, async_mode: true },
+        body: { target_path: target, decode_harr: true, async_mode: true, max_items: maxItems },
       });
       if (res.scan) {
         state.nasScan = res.scan;
@@ -542,7 +544,8 @@
           only_recoverable: !onlySelected,
         },
       });
-      showToast(`🚀 복구 작업 등록 완료 (${res.queued_items}개 파일)`);
+      const skipTxt = res.skipped_already_done > 0 ? ` · 기완료 ${res.skipped_already_done}개 제외` : '';
+      showToast(`🚀 복구 작업 등록 완료 (${res.queued_items}개 파일${skipTxt})`);
       refreshStatus();
     } catch (e) {
       showToast(`❌ 작업 등록 실패: ${e.message}`);
@@ -584,6 +587,7 @@
     btn.disabled = true;
     btn.textContent = '⏳ 백그라운드 스캔 요청 중...';
     try {
+      const maxItems = Number($('gdriveMaxItemsSelect')?.value || 500);
       const res = await apiFetch('/api/gdrive/scan', {
         method: 'POST',
         body: {
@@ -591,6 +595,7 @@
           folder_id: state.gdriveFolderId === 'root' ? '' : state.gdriveFolderId,
           folder_name: state.gdriveFolderLabel,
           peek_harr: true,
+          max_items: maxItems,
         },
       });
       state.gdrivePendingScanId = res.scan_id;
@@ -654,13 +659,20 @@
     }).join('');
   }
 
-  async function openJobDetail(jobId) {
+  async function openJobDetail(jobId, filterStatus = 'all') {
     try {
-      const res = await apiFetch(`/api/jobs/${encodeURIComponent(jobId)}`);
+      state.activeModalJobId = jobId;
+      state.activeModalStatus = filterStatus || 'all';
+      document.querySelectorAll('#modalJobStatusPills .pill-btn').forEach((b) => {
+        b.classList.toggle('active', b.dataset.jobStatus === state.activeModalStatus);
+      });
+      const qs = state.activeModalStatus !== 'all'
+        ? `?limit=1000&status=${encodeURIComponent(state.activeModalStatus)}`
+        : '?limit=1000';
+      const res = await apiFetch(`/api/jobs/${encodeURIComponent(jobId)}${qs}`);
       const j = res.job;
-      state.activeModalJobId = j.id;
       $('modalJobTitle').textContent = `작업 상세: ${j.id}`;
-      $('modalJobSummary').textContent = `대상: ${j.target} | 방식: ${j.mode} (${j.cleanup_mode}) | 성공 ${j.ok_items} · 원본복귀 ${j.promoted_items} · 불가 ${j.unrecoverable_items} · 실패 ${j.fail_items}`;
+      $('modalJobSummary').textContent = `대상: ${j.target} | 방식: ${j.mode} (${j.cleanup_mode}) | 성공 ${j.ok_items} · 원본복귀 ${j.promoted_items} · 불가 ${j.unrecoverable_items} · 실패 ${j.fail_items} (표시 ${(j.items || []).length}건)`;
       $('btnJobRetryFailed')?.classList.toggle('hidden', Number(j.fail_items || 0) <= 0);
       const rows = (j.items || []).map((it) => `<tr>
         <td class="mono-cell">${escapeHtml(it.orig_name)}</td>
@@ -670,7 +682,7 @@
         <td class="muted-text">${escapeHtml(it.verify_detail || it.error || '-')}</td>
         <td>${it.promoted ? '✅ 원복' : '-'} / ${it.cleaned ? '🗑️ 정리' : '-'}</td>
       </tr>`).join('');
-      $('modalJobItemsTbody').innerHTML = rows || '<tr><td colspan="6" class="empty-cell">항목 기록 없음</td></tr>';
+      $('modalJobItemsTbody').innerHTML = rows || '<tr><td colspan="6" class="empty-cell">해당 조건의 항목 기록 없음</td></tr>';
       $('modalJobDetail')?.classList.remove('hidden');
     } catch (e) {
       showToast(`❌ 상세 조회 실패: ${e.message}`);
@@ -704,7 +716,8 @@
     try {
       const res = await apiFetch(`/api/jobs/${encodeURIComponent(jobId)}/retry-failed`, { method: 'POST' });
       $('modalJobDetail')?.classList.add('hidden');
-      showToast(`↻ 실패 항목 ${res.queued_items}건 재시도 작업을 등록했습니다.`);
+      const skipTxt = res.skipped_missing > 0 ? ` (누락 ${res.skipped_missing}건 제외)` : '';
+      showToast(`↻ 실패 항목 ${res.queued_items}건 재시도 작업을 등록했습니다${skipTxt}.`);
       refreshStatus();
     } catch (e) {
       showToast(`❌ 재시도 요청 실패: ${e.message}`);
@@ -837,6 +850,11 @@
     $('btnJobModalOk')?.addEventListener('click', () => $('modalJobDetail')?.classList.add('hidden'));
     $('btnJobExportCsv')?.addEventListener('click', () => downloadJobCsv(state.activeModalJobId));
     $('btnJobRetryFailed')?.addEventListener('click', () => retryJobFailed(state.activeModalJobId));
+    $('modalJobStatusPills')?.addEventListener('click', (e) => {
+      const p = e.target.closest('[data-job-status]');
+      if (!p || !state.activeModalJobId) return;
+      openJobDetail(state.activeModalJobId, p.dataset.jobStatus);
+    });
 
     // Tab Switcher
     document.querySelectorAll('.tab-btn').forEach((btn) => {

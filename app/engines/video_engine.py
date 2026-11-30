@@ -9,7 +9,49 @@ import shutil
 import struct
 import subprocess
 from pathlib import Path
+import time
 from typing import Callable
+
+from ..harr import JobCancelledError, UnrecoverableFormatError
+
+
+def _check_cancel(cancel_check: Callable[[], bool] | None) -> None:
+    if cancel_check and cancel_check():
+        raise JobCancelledError("사용자에 의해 작업이 취소되었습니다.")
+
+
+def _run_ffmpeg(
+    cmd: list[str],
+    timeout: int = 300,
+    cancel_check: Callable[[], bool] | None = None,
+) -> subprocess.CompletedProcess:
+    """cancel_check 폴링을 지원하는 비차단 FFmpeg 실행 헬퍼."""
+    _check_cancel(cancel_check)
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    deadline = time.monotonic() + timeout
+    while proc.poll() is None:
+        if cancel_check and cancel_check():
+            proc.kill()
+            try:
+                proc.communicate(timeout=3)
+            except Exception:
+                pass
+            raise JobCancelledError("사용자에 의해 작업이 취소되었습니다.")
+        if time.monotonic() > deadline:
+            proc.kill()
+            try:
+                proc.communicate(timeout=3)
+            except Exception:
+                pass
+            raise subprocess.TimeoutExpired(cmd, timeout)
+        time.sleep(0.25)
+    out_b, err_b = proc.communicate()
+    return subprocess.CompletedProcess(
+        cmd,
+        proc.returncode,
+        stdout=out_b.decode("utf-8", "replace"),
+        stderr=err_b.decode("utf-8", "replace"),
+    )
 
 
 def _box(btype: bytes, payload: bytes) -> bytes:
@@ -57,7 +99,7 @@ def _make_dinf() -> bytes:
     return _box(b"dinf", dref_box)
 
 
-def _make_stsd_avc1(width: int, height: int, avcc_box: bytes) -> bytes:
+def _make_stsd_video(codec_tag: bytes, width: int, height: int, codec_box: bytes) -> bytes:
     # ISO/IEC 14496-12 VisualSampleEntry exact 18-byte block (>HHIIIH)
     entry_payload = (
         b"\x00" * 6
@@ -66,9 +108,17 @@ def _make_stsd_avc1(width: int, height: int, avcc_box: bytes) -> bytes:
         + struct.pack(">HHIIIH", width, height, 0x00480000, 0x00480000, 0, 1)
         + b"\x00" * 32
         + struct.pack(">Hh", 0x0018, -1)
-        + avcc_box
+        + codec_box
     )
-    return _fullbox(b"stsd", 0, 0, struct.pack(">I", 1) + _box(b"avc1", entry_payload))
+    return _fullbox(b"stsd", 0, 0, struct.pack(">I", 1) + _box(codec_tag, entry_payload))
+
+
+def _make_stsd_avc1(width: int, height: int, avcc_box: bytes) -> bytes:
+    return _make_stsd_video(b"avc1", width, height, avcc_box)
+
+
+def _make_stsd_hvc1(width: int, height: int, hvcc_box: bytes) -> bytes:
+    return _make_stsd_video(b"hvc1", width, height, hvcc_box)
 
 
 def _make_avcc_from_sps_pps(sps: bytes, pps: bytes) -> bytes:
@@ -274,10 +324,11 @@ def _sample_pts_sec(stts, ts: int, sample_1based: int) -> float:
     return ticks / ts
 
 
-def _copy_range(src, dst, length: int):
+def _copy_range(src, dst, length: int, cancel_check: Callable[[], bool] | None = None):
     buf_sz = 8 * 1024 * 1024
     rem = length
     while rem > 0:
+        _check_cancel(cancel_check)
         chunk = src.read(min(buf_sz, rem))
         if not chunk:
             break
@@ -293,7 +344,13 @@ def _build_filler_nal(size: int) -> bytes:
     return struct.pack(">I", size - 4) + b"\x0C" + b"\xFF" * (size - 5)
 
 
-def _recover_tail_moov(src_path: str, tmp_out: str, osize: int, enclen: int) -> str:
+def _recover_tail_moov(
+    src_path: str,
+    tmp_out: str,
+    osize: int,
+    enclen: int,
+    cancel_check: Callable[[], bool] | None = None,
+) -> str:
     with open(src_path, "rb") as src:
         moov_off, moov, _ = _find_tail_moov(src, osize, enclen)
         traks = []
@@ -395,17 +452,18 @@ def _recover_tail_moov(src_path: str, tmp_out: str, osize: int, enclen: int) -> 
                 if enclen > min_off:
                     dst.write(b"\x00" * (enclen - min_off))
                     src.seek(enclen)
-                    _copy_range(src, dst, osize - enclen)
+                    _copy_range(src, dst, osize - enclen, cancel_check=cancel_check)
                 else:
                     src.seek(min_off)
-                    _copy_range(src, dst, osize - min_off)
+                    _copy_range(src, dst, osize - min_off, cancel_check=cancel_check)
 
             if first_clean_kf is not None:
                 ss_t = first_clean_kf[2] + 0.015
-                r = subprocess.run(
+                r = _run_ffmpeg(
                     ["ffmpeg", "-y", "-v", "error", "-ss", f"{ss_t:.6f}", "-i", raw_tmp,
                      "-c", "copy", "-avoid_negative_ts", "make_zero", "-movflags", "+faststart", "-f", "mp4", tmp_out],
-                    capture_output=True, text=True, timeout=600,
+                    timeout=600,
+                    cancel_check=cancel_check,
                 )
                 if r.returncode == 0 and os.path.exists(tmp_out) and os.path.getsize(tmp_out) > 0:
                     return f"tail_moov_clean_trim(ss={first_clean_kf[2]:.2f}s)"
@@ -416,7 +474,13 @@ def _recover_tail_moov(src_path: str, tmp_out: str, osize: int, enclen: int) -> 
                 os.remove(raw_tmp)
 
 
-def _scan_keyframes_in_mdat(f, stsc_entries, stsz_list, stco_list) -> list[int]:
+def _scan_keyframes_in_mdat(
+    f,
+    stsc_entries,
+    stsz_list,
+    stco_list,
+    is_hevc: bool = False,
+) -> list[int]:
     kfs = []
     s_idx = 0
     num_chunks = len(stco_list)
@@ -448,10 +512,16 @@ def _scan_keyframes_in_mdat(f, stsc_entries, stsz_list, stco_list) -> list[int]:
                 is_idr = False
                 while pos + 5 <= len(buf):
                     nl = struct.unpack(">I", buf[pos:pos + 4])[0]
-                    nt = buf[pos + 4] & 0x1F
-                    if nt == 5:
-                        is_idr = True
-                        break
+                    if is_hevc:
+                        nt = (buf[pos + 4] >> 1) & 0x3F
+                        if 16 <= nt <= 21:
+                            is_idr = True
+                            break
+                    else:
+                        nt = buf[pos + 4] & 0x1F
+                        if nt == 5:
+                            is_idr = True
+                            break
                     if nl <= 0 or pos + 4 + nl > len(buf):
                         break
                     pos += 4 + nl
@@ -588,87 +658,245 @@ def find_sibling_avcc(src_path: str, sibling_bytes: bytes | None = None) -> tupl
     return None
 
 
-def _recover_faststart_with_avcc(src_path: str, tmp_out: str, osize: int, enclen: int, avcc_box: bytes, width: int, height: int) -> str:
+def _extract_faststart_layout(src_path: str, osize: int, enclen: int) -> dict:
+    """Faststart MP4의 암호화 구간 이후(최대 32MB)에서 트랙 테이블과 mdat 오프셋을 추출한다."""
     with open(src_path, "rb") as f:
         f.seek(enclen)
-        head_rd = min(16 * 1024 * 1024, max(0, osize - enclen))
+        head_rd = min(32 * 1024 * 1024, max(0, osize - enclen))
         hb = f.read(head_rd)
-        mdat_idx = hb.find(b"mdat")
-        if mdat_idx < 4:
-            raise ValueError("mdat not found in faststart head")
-        orig_mdat_off = enclen + mdat_idx - 4
 
-        ctts_pos = hb.find(b"ctts")
-        ctts_box = b""
-        if 4 <= ctts_pos < mdat_idx:
-            ctts_p = ctts_pos - 4
-            ctts_sz = struct.unpack(">I", hb[ctts_p:ctts_p + 4])[0]
+    mdat_idx = hb.find(b"mdat")
+    if mdat_idx < 4:
+        raise ValueError("mdat not found in faststart head (32MB)")
+    orig_mdat_off = enclen + mdat_idx - 4
+
+    ctts_pos = hb.find(b"ctts", 0, mdat_idx)
+    ctts_box = b""
+    if ctts_pos >= 4:
+        ctts_p = ctts_pos - 4
+        ctts_sz = struct.unpack(">I", hb[ctts_p:ctts_p + 4])[0]
+        if ctts_p + ctts_sz <= mdat_idx:
             ctts_box = hb[ctts_p:ctts_p + ctts_sz]
 
-        stsc_p = hb.find(b"stsc") - 4
-        stsc_sz = struct.unpack(">I", hb[stsc_p:stsc_p + 4])[0]
-        stsc_box = hb[stsc_p:stsc_p + stsc_sz]
-        stsc_cnt = struct.unpack(">I", hb[stsc_p + 12:stsc_p + 16])[0]
-        stsc_entries = [struct.unpack(">III", hb[stsc_p + 16 + k * 12:stsc_p + 28 + k * 12]) for k in range(stsc_cnt)]
+    stsc_pos = hb.find(b"stsc", 0, mdat_idx)
+    if stsc_pos < 4:
+        raise ValueError("stsc not found before mdat")
+    stsc_p = stsc_pos - 4
+    stsc_sz = struct.unpack(">I", hb[stsc_p:stsc_p + 4])[0]
+    stsc_box = hb[stsc_p:stsc_p + stsc_sz]
+    stsc_cnt = struct.unpack(">I", hb[stsc_p + 12:stsc_p + 16])[0]
+    stsc_entries = [struct.unpack(">III", hb[stsc_p + 16 + k * 12:stsc_p + 28 + k * 12]) for k in range(stsc_cnt)]
 
-        stsz_p = hb.find(b"stsz") - 4
-        stsz_sz = struct.unpack(">I", hb[stsz_p:stsz_p + 4])[0]
-        stsz_box = hb[stsz_p:stsz_p + stsz_sz]
-        _, vsamp = struct.unpack(">II", hb[stsz_p + 12:stsz_p + 20])
+    stsz_pos = hb.find(b"stsz", 0, mdat_idx)
+    if stsz_pos < 4:
+        raise ValueError("stsz not found before mdat")
+    stsz_p = stsz_pos - 4
+    stsz_sz = struct.unpack(">I", hb[stsz_p:stsz_p + 4])[0]
+    stsz_box = hb[stsz_p:stsz_p + stsz_sz]
+    fixed_sz, vsamp = struct.unpack(">II", hb[stsz_p + 12:stsz_p + 20])
+    if fixed_sz > 0:
+        stsz_list = [fixed_sz] * vsamp
+    else:
         stsz_list = list(struct.unpack(f">{vsamp}I", hb[stsz_p + 20:stsz_p + 20 + 4 * vsamp]))
 
-        stco_pos = hb.find(b"stco")
-        is_co64 = False
-        if stco_pos < 4 or stco_pos > (mdat_idx - 4):
-            stco_pos = hb.find(b"co64")
-            is_co64 = True
-        stco_p = stco_pos - 4
-        stco_sz = struct.unpack(">I", hb[stco_p:stco_p + 4])[0]
-        vchunks = struct.unpack(">I", hb[stco_p + 12:stco_p + 16])[0]
-        fmt_ch = "Q" if is_co64 else "I"
-        v_stco = list(struct.unpack(f">{vchunks}{fmt_ch}", hb[stco_p + 16:stco_p + 16 + (8 if is_co64 else 4) * vchunks]))
+    stco_pos = hb.find(b"stco", 0, mdat_idx)
+    is_co64 = False
+    if stco_pos < 4:
+        stco_pos = hb.find(b"co64", 0, mdat_idx)
+        is_co64 = True
+    if stco_pos < 4:
+        raise ValueError("stco/co64 not found before mdat")
+    stco_p = stco_pos - 4
+    stco_sz = struct.unpack(">I", hb[stco_p:stco_p + 4])[0]
+    vchunks = struct.unpack(">I", hb[stco_p + 12:stco_p + 16])[0]
+    fmt_ch = "Q" if is_co64 else "I"
+    v_stco = list(struct.unpack(f">{vchunks}{fmt_ch}", hb[stco_p + 16:stco_p + 16 + (8 if is_co64 else 4) * vchunks]))
 
-        trak2_p = hb.find(b"trak", stco_p + stco_sz) - 4
+    trak2_raw = b""
+    a_sec = 0.0
+    trak2_idx = hb.find(b"trak", stco_p + stco_sz, mdat_idx)
+    if trak2_idx >= 4:
+        trak2_p = trak2_idx - 4
         trak2_sz = struct.unpack(">I", hb[trak2_p:trak2_p + 4])[0]
-        trak2_raw = hb[trak2_p:trak2_p + trak2_sz]
-        a_info = _parse_trak_timing_and_stco(trak2_raw)
-        a_sec = (a_info["dur"] / a_info["ts"]) if a_info["ts"] else (vsamp / 30.0)
+        if trak2_p + trak2_sz <= mdat_idx and trak2_sz >= 8:
+            trak2_raw = hb[trak2_p:trak2_p + trak2_sz]
+            a_info = _parse_trak_timing_and_stco(trak2_raw)
+            a_sec = (a_info["dur"] / a_info["ts"]) if a_info.get("ts") else 0.0
 
-        v_ts, v_delta = 15360, 512
-        fps_est = (vsamp / a_sec) if a_sec > 0 else 30.0
-        if abs(fps_est - 24.0) < 0.5:
-            v_ts, v_delta = 24000, 1000
-        elif abs(fps_est - 25.0) < 0.5:
-            v_ts, v_delta = 12800, 512
-        elif abs(fps_est - 60.0) < 0.5:
-            v_ts, v_delta = 30720, 512
+    v_ts, v_delta = 15360, 512
+    fps_est = (vsamp / a_sec) if a_sec > 0 else 30.0
+    if abs(fps_est - 24.0) < 0.6:
+        v_ts, v_delta = 24000, 1000
+    elif abs(fps_est - 25.0) < 0.5:
+        v_ts, v_delta = 12800, 512
+    elif abs(fps_est - 60.0) < 0.5:
+        v_ts, v_delta = 30720, 512
 
-        dur_v = vsamp * v_delta
-        mvhd_ts = 1000
-        dur_m = int(round(max(dur_v / v_ts, a_sec) * mvhd_ts))
-        kfs = _scan_keyframes_in_mdat(f, stsc_entries, stsz_list, v_stco)
+    return {
+        "orig_mdat_off": orig_mdat_off,
+        "ctts_box": ctts_box,
+        "stsc_box": stsc_box,
+        "stsc_entries": stsc_entries,
+        "stsz_box": stsz_box,
+        "stsz_list": stsz_list,
+        "vsamp": vsamp,
+        "is_co64": is_co64,
+        "v_stco": v_stco,
+        "trak2_raw": trak2_raw,
+        "a_sec": a_sec if a_sec > 0 else (vsamp / 30.0),
+        "v_ts": v_ts,
+        "v_delta": v_delta,
+    }
+
+
+def _probe_faststart_mini_mp4(
+    src_path: str,
+    osize: int,
+    layout: dict,
+    codec_box: bytes,
+    width: int,
+    height: int,
+    is_hevc: bool,
+    tmp_dir: str,
+    cancel_check: Callable[[], bool] | None = None,
+) -> bool:
+    """대용량 mdat 전체 복사 전, 선두 1-GOP(~2MB) 미니 MP4로 디코딩 가능 여부를 초고속 검증한다."""
+    _check_cancel(cancel_check)
+    v_stco = layout["v_stco"]
+    stsc_entries = layout["stsc_entries"]
+    stsz_list = layout["stsz_list"]
+    if not v_stco or not stsc_entries or not stsz_list:
+        return False
+
+    samples = _get_samples_in_chunks(stsc_entries, stsz_list, v_stco, max_off=osize, max_samples=24)
+    if not samples:
+        return False
+
+    sample_payloads = bytearray()
+    mini_sizes: list[int] = []
+    with open(src_path, "rb") as f:
+        for _, off, ssz, _ in samples:
+            if off < 0 or off + ssz > osize or len(sample_payloads) + ssz > 4 * 1024 * 1024:
+                break
+            f.seek(off)
+            chunk = f.read(ssz)
+            if len(chunk) != ssz:
+                break
+            sample_payloads.extend(chunk)
+            mini_sizes.append(ssz)
+
+    if not mini_sizes:
+        return False
+
+    v_ts, v_delta = layout["v_ts"], layout["v_delta"]
+    dur_v = len(mini_sizes) * v_delta
+    stsd_box = _make_stsd_hvc1(width, height, codec_box) if is_hevc else _make_stsd_avc1(width, height, codec_box)
+    brand = b"isom\x00\x00\x02\x00isomiso2hvc1mp41" if is_hevc else b"isom\x00\x00\x02\x00isomiso2avc1mp41"
+    ftyp = _box(b"ftyp", brand)
+
+    def make_mini_moov(mdat_data_off: int) -> bytes:
+        stbl = _box(
+            b"stbl",
+            stsd_box
+            + _make_stts([(len(mini_sizes), v_delta)])
+            + _make_stss([1])
+            + _make_stsc([(1, len(mini_sizes), 1)])
+            + _make_stsz(mini_sizes)
+            + _make_stco([mdat_data_off]),
+        )
+        minf = _box(b"minf", _make_vmhd() + _make_dinf() + stbl)
+        mdia = _box(b"mdia", _make_mdhd(v_ts, dur_v) + _make_hdlr(b"vide") + minf)
+        trak = _box(b"trak", _make_tkhd(1, max(1, int(round(dur_v * 1000 / v_ts))), width, height) + mdia)
+        return _box(b"moov", _make_mvhd(1000, max(1, int(round(dur_v * 1000 / v_ts))), 2) + trak)
+
+    moov0 = make_mini_moov(0)
+    data_off = len(ftyp) + len(moov0) + 8
+    moov1 = make_mini_moov(data_off)
+    if len(moov1) != len(moov0):
+        data_off = len(ftyp) + len(moov1) + 8
+        moov1 = make_mini_moov(data_off)
+
+    mini_path = os.path.join(tmp_dir, f".mini_probe_{width}x{height}_{'hevc' if is_hevc else 'avc'}.mp4")
+    try:
+        with open(mini_path, "wb") as mf:
+            mf.write(ftyp + moov1 + _box(b"mdat", bytes(sample_payloads)))
+        r = _run_ffmpeg(
+            ["ffmpeg", "-v", "error", "-xerror", "-i", mini_path, "-frames:v", "1", "-f", "null", "-"],
+            timeout=15,
+            cancel_check=cancel_check,
+        )
+        return r.returncode == 0 and not r.stderr.strip()
+    except JobCancelledError:
+        raise
+    except Exception:
+        return False
+    finally:
+        if os.path.exists(mini_path):
+            try:
+                os.remove(mini_path)
+            except OSError:
+                pass
+
+
+def _recover_faststart_with_avcc(
+    src_path: str,
+    tmp_out: str,
+    osize: int,
+    enclen: int,
+    avcc_box: bytes,
+    width: int,
+    height: int,
+    is_hevc: bool = False,
+    cancel_check: Callable[[], bool] | None = None,
+    layout: dict | None = None,
+) -> str:
+    if layout is None:
+        layout = _extract_faststart_layout(src_path, osize, enclen)
+    orig_mdat_off = layout["orig_mdat_off"]
+    ctts_box = layout["ctts_box"]
+    stsc_box = layout["stsc_box"]
+    stsc_entries = layout["stsc_entries"]
+    stsz_box = layout["stsz_box"]
+    stsz_list = layout["stsz_list"]
+    vsamp = layout["vsamp"]
+    is_co64 = layout["is_co64"]
+    v_stco = layout["v_stco"]
+    trak2_raw = layout["trak2_raw"]
+    a_sec = layout["a_sec"]
+    v_ts, v_delta = layout["v_ts"], layout["v_delta"]
+
+    dur_v = vsamp * v_delta
+    mvhd_ts = 1000
+    dur_m = int(round(max(dur_v / v_ts, a_sec) * mvhd_ts))
+    stsd_box = _make_stsd_hvc1(width, height, avcc_box) if is_hevc else _make_stsd_avc1(width, height, avcc_box)
+    brand = b"isom\x00\x00\x02\x00isomiso2hvc1mp41" if is_hevc else b"isom\x00\x00\x02\x00isomiso2avc1mp41"
+
+    with open(src_path, "rb") as f:
+        kfs = _scan_keyframes_in_mdat(f, stsc_entries, stsz_list, v_stco, is_hevc=is_hevc)
         if not kfs:
             kfs = [1]
 
         def build_moov_for_delta(delta: int):
             shifted_v = [o + delta for o in v_stco]
-            shifted_t2 = _shift_stco_box(trak2_raw, delta)
+            shifted_t2 = _shift_stco_box(trak2_raw, delta) if trak2_raw else b""
+            offset_box = _make_co64(shifted_v) if is_co64 else _make_stco(shifted_v)
             stbl1 = _box(
                 b"stbl",
-                _make_stsd_avc1(width, height, avcc_box)
+                stsd_box
                 + _make_stts([(vsamp, v_delta)])
                 + ctts_box
                 + _make_stss(kfs)
                 + stsc_box
                 + stsz_box
-                + _make_stco(shifted_v),
+                + offset_box,
             )
             minf1 = _box(b"minf", _make_vmhd() + _make_dinf() + stbl1)
             mdia1 = _box(b"mdia", _make_mdhd(v_ts, dur_v) + _make_hdlr(b"vide") + minf1)
             trak1 = _box(b"trak", _make_tkhd(1, int(round(dur_v * mvhd_ts / v_ts)), width, height) + mdia1)
-            return _box(b"moov", _make_mvhd(mvhd_ts, dur_m, 3) + trak1 + shifted_t2)
+            next_tid = 3 if trak2_raw else 2
+            return _box(b"moov", _make_mvhd(mvhd_ts, dur_m, next_tid) + trak1 + shifted_t2)
 
-        ftyp = _box(b"ftyp", b"isom\x00\x00\x02\x00isomiso2avc1mp41")
+        ftyp = _box(b"ftyp", brand)
         moov0 = build_moov_for_delta(0)
         new_off0 = len(ftyp) + len(moov0)
         if new_off0 <= orig_mdat_off and (orig_mdat_off - new_off0) >= 8:
@@ -687,31 +915,48 @@ def _recover_faststart_with_avcc(src_path: str, tmp_out: str, osize: int, enclen
         with open(tmp_out, "wb") as dst:
             dst.write(header)
             f.seek(orig_mdat_off)
-            _copy_range(f, dst, osize - orig_mdat_off)
-    return f"faststart_sibling_avcc({width}x{height}, kfs={len(kfs)})"
+            _copy_range(f, dst, osize - orig_mdat_off, cancel_check=cancel_check)
+    return f"faststart_sibling_{'hvc1' if is_hevc else 'avcc'}({width}x{height}, kfs={len(kfs)})"
 
 
-def _recover_faststart_inband_aud(src_path: str, tmp_out: str, osize: int, enclen: int) -> str:
+def _recover_faststart_inband_aud(
+    src_path: str,
+    tmp_out: str,
+    osize: int,
+    enclen: int,
+    cancel_check: Callable[[], bool] | None = None,
+) -> str:
     with open(src_path, "rb") as f:
         f.seek(enclen)
-        hb = f.read(min(2 * 1024 * 1024, max(0, osize - enclen)))
+        hb = f.read(min(32 * 1024 * 1024, max(0, osize - enclen)))
         mdat_idx = hb.find(b"mdat")
         if mdat_idx < 4:
             raise ValueError("mdat not found in faststart inband head")
         orig_mdat_off = enclen + mdat_idx - 4
-        stco_pos = hb.find(b"stco")
+        stco_pos = hb.find(b"stco", 0, mdat_idx)
+        is_co64 = False
         if stco_pos < 4:
-            raise ValueError("stco not found for faststart inband")
+            stco_pos = hb.find(b"co64", 0, mdat_idx)
+            is_co64 = True
+        if stco_pos < 4:
+            raise ValueError("stco/co64 not found for faststart inband")
         stco_p = stco_pos - 4
         vchunks = struct.unpack(">I", hb[stco_p + 12:stco_p + 16])[0]
-        v_stco = list(struct.unpack(f">{vchunks}I", hb[stco_p + 16:stco_p + 16 + 4 * vchunks]))
-        trak2_p = hb.find(b"trak", stco_p) - 4
-        trak2_sz = struct.unpack(">I", hb[trak2_p:trak2_p + 4])[0]
-        trak2_raw = hb[trak2_p:trak2_p + trak2_sz]
-        a_info = _parse_trak_timing_and_stco(trak2_raw)
-        a_sec = (a_info["dur"] / a_info["ts"]) if a_info["ts"] else 1.0
+        fmt_ch = "Q" if is_co64 else "I"
+        v_stco = list(struct.unpack(f">{vchunks}{fmt_ch}", hb[stco_p + 16:stco_p + 16 + (8 if is_co64 else 4) * vchunks]))
+        trak2_raw = b""
+        a_info: dict = {"stco": []}
+        a_sec = 0.0
+        trak2_idx = hb.find(b"trak", stco_p, mdat_idx)
+        if trak2_idx >= 4:
+            trak2_p = trak2_idx - 4
+            trak2_sz = struct.unpack(">I", hb[trak2_p:trak2_p + 4])[0]
+            if trak2_p + trak2_sz <= mdat_idx and trak2_sz >= 8:
+                trak2_raw = hb[trak2_p:trak2_p + trak2_sz]
+                a_info = _parse_trak_timing_and_stco(trak2_raw)
+                a_sec = (a_info["dur"] / a_info["ts"]) if a_info.get("ts") else 0.0
 
-        all_pts = sorted([(o, 1, idx) for idx, o in enumerate(v_stco)] + [(o, 2, idx) for idx, o in enumerate(a_info["stco"])])
+        all_pts = sorted([(o, 1, idx) for idx, o in enumerate(v_stco)] + [(o, 2, idx) for idx, o in enumerate(a_info.get("stco", []))])
         all_pts.append((osize, 0, -1))
         chunk_ends = {}
         for k in range(len(all_pts) - 1):
@@ -723,6 +968,8 @@ def _recover_faststart_inband_aud(src_path: str, tmp_out: str, osize: int, encle
         sps = pps = None
 
         for ci, coff in enumerate(v_stco):
+            if ci % 256 == 0:
+                _check_cancel(cancel_check)
             cend = chunk_ends[ci]
             pos = coff
             chunk_samples = []
@@ -806,7 +1053,7 @@ def _recover_faststart_inband_aud(src_path: str, tmp_out: str, osize: int, encle
         with open(tmp_out, "wb") as dst:
             dst.write(ftyp + moov1)
             f.seek(orig_mdat_off)
-            _copy_range(f, dst, osize - orig_mdat_off)
+            _copy_range(f, dst, osize - orig_mdat_off, cancel_check=cancel_check)
     return f"faststart_inband_aud({width}x{height}, fps={fps}, samples={vsamp})"
 
 
@@ -862,7 +1109,14 @@ def _parse_ebml_elem(buf: bytes, p: int, end: int):
     return eid, hdr, esz, p + hdr, min(end, p + hdr + esz)
 
 
-def _build_hvcc(vps: bytes, sps: bytes, pps: bytes) -> bytes:
+def _build_hvcc(
+    vps: bytes,
+    sps: bytes,
+    pps: bytes,
+    chroma_format_idc: int = 1,
+    bit_depth_luma_m8: int = 0,
+    bit_depth_chroma_m8: int = 0,
+) -> bytes:
     rbsp = bytearray()
     i = 2
     while i < len(sps):
@@ -877,7 +1131,12 @@ def _build_hvcc(vps: bytes, sps: bytes, pps: bytes) -> bytes:
     hdr.extend(rbsp[6:12].ljust(6, b"\x00"))
     hdr.append(rbsp[12] if len(rbsp) > 12 else 90)
     hdr.extend(struct.pack(">H", 0xF000))
-    hdr.extend([0xFC, 0xFD, 0xFA, 0xFA])
+    hdr.extend([
+        0xFC,
+        0xFC | (chroma_format_idc & 0x03),
+        0xF8 | (bit_depth_luma_m8 & 0x07),
+        0xF8 | (bit_depth_chroma_m8 & 0x07),
+    ])
     hdr.extend(struct.pack(">H", 0))
     hdr.append((1 << 3) | (1 << 2) | 3)
     hdr.append(3)
@@ -888,8 +1147,35 @@ def _build_hvcc(vps: bytes, sps: bytes, pps: bytes) -> bytes:
     return bytes(hdr)
 
 
-def _parse_hevc_sps_wh(sps: bytes) -> tuple[int, int]:
-    """Parse pic_width_in_luma_samples and pic_height_in_luma_samples from HEVC SPS NAL."""
+class _BitReader:
+    """ISO/IEC 비트스트림 & Exp-Golomb(ue) 안전 파서."""
+
+    def __init__(self, data: bytes | bytearray):
+        self.data = data
+        self.pos = 0
+        self.total_bits = len(data) * 8
+
+    def read_bits(self, n: int) -> int:
+        val = 0
+        for _ in range(n):
+            if self.pos >= self.total_bits:
+                return val
+            bit = (self.data[self.pos >> 3] >> (7 - (self.pos & 7))) & 1
+            val = (val << 1) | bit
+            self.pos += 1
+        return val
+
+    def read_ue(self) -> int:
+        zeros = 0
+        while self.pos < self.total_bits and self.read_bits(1) == 0:
+            zeros += 1
+            if zeros > 31:
+                return 0
+        return ((1 << zeros) - 1) + self.read_bits(zeros)
+
+
+def _parse_hevc_sps_info(sps: bytes) -> tuple[int, int, int, int, int]:
+    """HEVC SPS에서 크롭 반영 해상도와 크로마/비트심도 메타데이터를 파싱한다."""
     try:
         rbsp = bytearray()
         i = 2
@@ -900,86 +1186,377 @@ def _parse_hevc_sps_wh(sps: bytes) -> tuple[int, int]:
             else:
                 rbsp.append(sps[i])
                 i += 1
-
-        pos = 0
-        def u(n: int) -> int:
-            nonlocal pos
-            v = 0
-            for _ in range(n):
-                v = (v << 1) | ((rbsp[pos >> 3] >> (7 - (pos & 7))) & 1)
-                pos += 1
-            return v
-
-        def ue() -> int:
-            z = 0
-            while u(1) == 0 and z < 32:
-                z += 1
-            return (1 << z) - 1 + u(z) if z else 0
-
-        u(4)  # vps_id
-        max_sub_layers_m1 = u(3)
-        u(1)  # temporal_id_nesting_flag
-        # profile_tier_level(1, max_sub_layers_m1)
-        u(2); u(1); u(5); u(32); u(48); u(8)
-        sub_prof = [u(1) for _ in range(max_sub_layers_m1)]
-        sub_lvl = [u(1) for _ in range(max_sub_layers_m1)]
+        br = _BitReader(rbsp)
+        br.read_bits(4)  # sps_video_parameter_set_id
+        max_sub_layers_m1 = br.read_bits(3)
+        br.read_bits(1)  # sps_temporal_id_nesting_flag
+        br.read_bits(88)
+        br.read_bits(8)
         if max_sub_layers_m1 > 0:
+            sub_flags = [(br.read_bits(1), br.read_bits(1)) for _ in range(max_sub_layers_m1)]
             for _ in range(8 - max_sub_layers_m1):
-                u(2)
-        for k in range(max_sub_layers_m1):
-            if sub_prof[k]:
-                u(88)
-            if sub_lvl[k]:
-                u(8)
-        ue()  # sps_id
-        cf = ue()
-        if cf == 3:
-            u(1)
-        w = ue()
-        h = ue()
-        if 64 <= w <= 8192 and 64 <= h <= 8192:
-            return w, h
+                br.read_bits(2)
+            for p_flag, l_flag in sub_flags:
+                if p_flag:
+                    br.read_bits(88)
+                if l_flag:
+                    br.read_bits(8)
+        br.read_ue()  # sps_seq_parameter_set_id
+        chroma_format_idc = min(3, br.read_ue())
+        if chroma_format_idc == 3:
+            br.read_bits(1)
+        width = br.read_ue()
+        height = br.read_ue()
+        if br.read_bits(1):  # conformance_window_flag
+            left = br.read_ue()
+            right = br.read_ue()
+            top = br.read_ue()
+            bottom = br.read_ue()
+            sub_w = 2 if chroma_format_idc in (1, 2) else 1
+            sub_h = 2 if chroma_format_idc == 1 else 1
+            width = max(16, width - sub_w * (left + right))
+            height = max(16, height - sub_h * (top + bottom))
+        bd_luma_m8 = min(6, br.read_ue())
+        bd_chroma_m8 = min(6, br.read_ue())
+        if 64 <= width <= 8192 and 64 <= height <= 8192:
+            return width, height, chroma_format_idc, bd_luma_m8, bd_chroma_m8
     except Exception:
         pass
-    return 1920, 1080
+    return 1920, 1080, 1, 0, 0
 
 
-def _detect_video_codec_from_nals(payload: bytes) -> tuple[str, bytes | None, int, int]:
-    """Detect H.264 AVC or HEVC + real (width, height) from Annex-B frames in a keyframe SimpleBlock."""
-    if b"\x00\x00\x01" in payload[:256]:
-        parts = [p for p in payload.split(b"\x00\x00\x01") if p]
-        sps_h264 = pps_h264 = None
-        vps = sps_hevc = pps_hevc = None
-        for nal in parts:
-            n = nal[:-1] if nal.endswith(b"\x00") else nal
+def _parse_hevc_sps_wh(sps: bytes) -> tuple[int, int]:
+    """HEVC SPS에서 크롭 반영 해상도(width, height)만 반환한다."""
+    w, h, _, _, _ = _parse_hevc_sps_info(sps)
+    return w, h
+
+
+def _guess_resolutions_from_filename(filename_hint: str = "") -> list[tuple[int, int]]:
+    """파일명 힌트(1080p/2160p/720p)를 최우선 배치하고 블루레이 크롭 비율을 포함한 해상도 후보를 반환한다."""
+    low = (filename_hint or "").lower()
+    ordered: list[tuple[int, int]] = []
+    if any(k in low for k in ("2160p", "4k", "uhd")):
+        ordered += [(3840, 2160), (3840, 1600), (3840, 1608), (3840, 2076)]
+    if any(k in low for k in ("1080p", "fhd", "bluray", "bdrip", "web-dl", "webrip", "brrip")):
+        ordered += [(1920, 1080), (1920, 800), (1920, 804), (1920, 808), (1920, 816), (1920, 1036), (1920, 1040), (1440, 1080)]
+    if any(k in low for k in ("720p", "hd")):
+        ordered += [(1280, 720), (1280, 536), (1280, 544), (1280, 692)]
+    if any(k in low for k in ("480p", "dvd")):
+        ordered += [(854, 480), (720, 480), (640, 480)]
+    defaults = [
+        (1920, 1080), (1920, 800), (1920, 804), (1920, 816), (1920, 1040),
+        (1280, 720), (1280, 536), (1440, 1080), (3840, 2160), (3840, 1600),
+    ]
+    seen: set[tuple[int, int]] = set()
+    res: list[tuple[int, int]] = []
+    for pair in ordered + defaults:
+        if pair not in seen:
+            seen.add(pair)
+            res.append(pair)
+    return res
+
+
+def _iter_len4_nals(buf: bytes) -> list[bytes]:
+    """4바이트 빅엔디언 길이 프리픽스(HVCC/AVCC) NAL 체인을 안전하게 파싱한다."""
+    nals: list[bytes] = []
+    pos = 0
+    n = len(buf)
+    while pos + 4 <= n:
+        nl = struct.unpack(">I", buf[pos:pos + 4])[0]
+        if nl <= 0 or pos + 4 + nl > n:
+            break
+        nals.append(buf[pos + 4:pos + 4 + nl])
+        pos += 4 + nl
+    if nals and pos == n:
+        return nals
+    if nals and (nals[0][0] & 0x80) == 0:
+        h264_t = nals[0][0] & 0x1F
+        hevc_t = (nals[0][0] >> 1) & 0x3F
+        if (hevc_t in (32, 33, 34, 35, 39, 19, 20, 21) and len(nals[0]) >= 2 and (nals[0][1] & 0x07) != 0) or h264_t in (5, 6, 7, 8, 9):
+            return nals
+    return []
+
+
+def _detect_video_codec_from_nals(
+    payload_or_samples: bytes | list[bytes],
+    filename_hint: str = "",
+) -> tuple[str, bytes | None, int, int]:
+    """Annex-B 및 4바이트 길이 프리픽스(HVCC/AVCC) NAL + SEI/파일명 힌트로 H.264/HEVC 코덱과 해상도를 판별한다."""
+    samples = [bytes(payload_or_samples)] if isinstance(payload_or_samples, (bytes, bytearray)) else list(payload_or_samples or [])
+    sps_h264 = pps_h264 = None
+    vps = sps_hevc = pps_hevc = None
+    hevc_vcl = False
+    h264_vcl = False
+    sei_text = ""
+
+    def scan_nals(nal_list: list[bytes]) -> None:
+        nonlocal sps_h264, pps_h264, vps, sps_hevc, pps_hevc, hevc_vcl, h264_vcl, sei_text
+        for n in nal_list:
             if not n:
                 continue
-            h264_t = n[0] & 0x1F
-            hevc_t = (n[0] >> 1) & 0x3F
-            if hevc_t == 32 and vps is None:
-                vps = n
-            elif hevc_t == 33 and sps_hevc is None:
-                sps_hevc = n
-            elif hevc_t == 34 and pps_hevc is None:
-                pps_hevc = n
-            elif h264_t == 7 and sps_h264 is None:
+            b0 = n[0]
+            if (b0 & 0x80) != 0:
+                continue
+            hevc_t = (b0 >> 1) & 0x3F
+            hevc_tid_ok = len(n) >= 2 and (n[1] & 0x07) != 0
+            h264_t = b0 & 0x1F
+            if hevc_tid_ok:
+                if hevc_t == 32 and vps is None:
+                    vps = n
+                elif hevc_t == 33 and sps_hevc is None:
+                    sps_hevc = n
+                elif hevc_t == 34 and pps_hevc is None:
+                    pps_hevc = n
+                elif 0 <= hevc_t <= 31:
+                    hevc_vcl = True
+            if h264_t == 7 and sps_h264 is None:
                 sps_h264 = n
             elif h264_t == 8 and pps_h264 is None:
                 pps_h264 = n
-        if vps and sps_hevc and pps_hevc:
-            w, h = _parse_hevc_sps_wh(sps_hevc)
-            return "hevc", _build_hvcc(vps, sps_hevc, pps_hevc), w, h
-        if sps_h264 and pps_h264:
-            w, h = _parse_sps_wh(sps_h264)
-            avcc = _make_avcc_from_sps_pps(sps_h264, pps_h264)
-            return "avc", avcc[8:], w, h
+            elif 1 <= h264_t <= 5:
+                h264_vcl = True
+            if b"x264 - core" in n or b"x265" in n:
+                sei_text += n.decode("ascii", errors="ignore")
+
+    for payload in samples:
+        if not payload:
+            continue
+        if b"\x00\x00\x01" in payload[:1024]:
+            parts = [p for p in payload.split(b"\x00\x00\x01") if p]
+            scan_nals([p[:-1] if p.endswith(b"\x00") else p for p in parts])
+        len4 = _iter_len4_nals(payload)
+        if len4:
+            scan_nals(len4)
+
+    if vps and sps_hevc and pps_hevc:
+        w, h, cf, bdl, bdc = _parse_hevc_sps_info(sps_hevc)
+        return "hevc", bytes(_build_hvcc(vps, sps_hevc, pps_hevc, cf, bdl, bdc)), w, h
+    if sps_h264 and pps_h264:
+        w, h = _parse_sps_wh(sps_h264)
+        avcc = _make_avcc_from_sps_pps(sps_h264, pps_h264)
+        return "avc", avcc[8:], w, h
+
+    res_hint = _guess_resolutions_from_filename(filename_hint)[0]
+    low = (filename_hint or "").lower()
+    if "x265" in sei_text.lower() or (hevc_vcl and ("x265" in low or "hevc" in low or "h265" in low or not h264_vcl)):
+        return "hevc", None, res_hint[0], res_hint[1]
+    if "x264" in sei_text.lower() or h264_vcl or any(k in low for k in ("x264", "h264", "avc")):
+        return "avc", None, res_hint[0], res_hint[1]
     return "unknown", None, 1920, 1080
 
 
-def _recover_mkv_dynamic(src_path: str, tmp_out: str, osize: int, enclen: int) -> str:
-    """Dynamically locate first Cluster, probe active tracks & codecs, rebuild EBML & remux."""
+def _unwrap_mkv_first_frame(payload: bytes, flags: int) -> bytes:
+    """Matroska SimpleBlock/BlockGroup의 Xiph/Fixed/EBML Lacing 헤더를 건너뛰고 첫 프레임을 반환한다."""
+    lacing = flags & 0x06
+    if lacing == 0 or len(payload) < 2:
+        return payload
+    num_m1 = payload[0]
+    pos = 1
+    if lacing == 0x04:  # Fixed-size lacing
+        return payload[pos:]
+    if lacing == 0x02:  # Xiph lacing
+        for _ in range(num_m1):
+            while pos < len(payload) and payload[pos] == 255:
+                pos += 1
+            if pos < len(payload):
+                pos += 1
+        return payload[pos:]
+    # EBML lacing
+    if pos < len(payload):
+        _, w0 = _read_vint(payload, pos, is_id=False)
+        pos += w0
+        for _ in range(max(0, num_m1 - 1)):
+            if pos >= len(payload):
+                break
+            _, wk = _read_vint(payload, pos, is_id=False)
+            pos += max(1, wk)
+    return payload[pos:]
+
+
+def _build_mkv_aux_track_entry(tno: int, unwrapped_samples: list[bytes], had_block_group: bool) -> bytes | None:
+    """비-비디오 트랙(오디오/자막)의 프레임 바이트를 분석해 MKV TrackEntry(0xAE)를 생성한다."""
+    first = next((s for s in unwrapped_samples if s), b"")
+    head16 = first[:16]
+    # 1. AC-3 / E-AC-3 (0x0B77 syncword)
+    ac3_off = head16.find(b"\x0b\x77")
+    if ac3_off != -1 and ac3_off + 6 <= len(first):
+        bsid = (first[ac3_off + 5] >> 3)
+        codec_id = "A_EAC3" if bsid > 10 else "A_AC3"
+        chans = 6 if bsid > 10 else 2
+        return _mkv_elem("ae", (
+            _mkv_uint("d7", tno) + _mkv_uint("73c5", 1000 + tno) + _mkv_uint("83", 2)
+            + _mkv_str("86", codec_id)
+            + _mkv_elem("e1", _mkv_float("b5", 48000.0) + _mkv_uint("9f", chans))
+        ))
+    # 2. DTS / DTS-HD
+    if any(sig in head16 for sig in (b"\x7f\xfe\x80\x01", b"\x64\x58\x20\x25", b"\x1f\xff\xe8\x00")):
+        return _mkv_elem("ae", (
+            _mkv_uint("d7", tno) + _mkv_uint("73c5", 1000 + tno) + _mkv_uint("83", 2)
+            + _mkv_str("86", "A_DTS")
+            + _mkv_elem("e1", _mkv_float("b5", 48000.0) + _mkv_uint("9f", 6))
+        ))
+    # 3. Dolby TrueHD
+    if b"\xf8\x72\x6f\xba" in head16:
+        return _mkv_elem("ae", (
+            _mkv_uint("d7", tno) + _mkv_uint("73c5", 1000 + tno) + _mkv_uint("83", 2)
+            + _mkv_str("86", "A_TRUEHD")
+            + _mkv_elem("e1", _mkv_float("b5", 48000.0) + _mkv_uint("9f", 8))
+        ))
+    # 4. PGS Subtitle (zlib compressed or uncompressed PG segment)
+    if len(first) >= 2 and first[0] == 0x78 and first[1] in (0x9C, 0xDA, 0x01):
+        comp_zlib = _mkv_elem("6d80", _mkv_elem("6240", _mkv_elem("5034", _mkv_uint("4254", 0))))
+        return _mkv_elem("ae", (
+            _mkv_uint("d7", tno) + _mkv_uint("73c5", 1000 + tno) + _mkv_uint("83", 0x11)
+            + _mkv_str("86", "S_HDMV/PGS") + comp_zlib
+        ))
+    if first[:2] == b"PG" or (had_block_group and len(first) >= 3 and first[0] in (0x14, 0x15, 0x16, 0x17, 0x80) and first[1] in (0x00, 0x01, 0x02)):
+        return _mkv_elem("ae", (
+            _mkv_uint("d7", tno) + _mkv_uint("73c5", 1000 + tno) + _mkv_uint("83", 0x11)
+            + _mkv_str("86", "S_HDMV/PGS")
+        ))
+    # 5. Text / ASS Subtitles (BlockGroup, printable UTF-8 < 1KB)
+    if had_block_group and 0 < len(first) < 1024 and b"\x00" not in first:
+        try:
+            txt = first.decode("utf-8")
+            printable = sum(1 for ch in txt if ch.isprintable() or ch in "\r\n\t")
+            if printable >= len(txt) * 0.85:
+                sub_codec = "S_TEXT/ASS" if txt.count(",") >= 6 else "S_TEXT/UTF8"
+                return _mkv_elem("ae", (
+                    _mkv_uint("d7", tno) + _mkv_uint("73c5", 1000 + tno) + _mkv_uint("83", 0x11)
+                    + _mkv_str("86", sub_codec)
+                ))
+        except UnicodeDecodeError:
+            pass
+    # 6. MPEG Layer 3 (MP3 syncword with Layer bits == 01, distinct from ADTS 00)
+    if len(first) >= 4 and first[0] == 0xFF and (first[1] & 0xE6) in (0xE2, 0xFA, 0xF2, 0xE3):
+        return _mkv_elem("ae", (
+            _mkv_uint("d7", tno) + _mkv_uint("73c5", 1000 + tno) + _mkv_uint("83", 2)
+            + _mkv_str("86", "A_MPEG/L3")
+            + _mkv_elem("e1", _mkv_float("b5", 48000.0) + _mkv_uint("9f", 2))
+        ))
+    # 7. Default AAC Audio with standard 48kHz stereo AudioSpecificConfig (\x11\x90)
+    return _mkv_elem("ae", (
+        _mkv_uint("d7", tno) + _mkv_uint("73c5", 1000 + tno) + _mkv_uint("83", 2)
+        + _mkv_str("86", "A_AAC") + _mkv_elem("63a2", b"\x11\x90")
+        + _mkv_elem("e1", _mkv_float("b5", 48000.0) + _mkv_uint("9f", 2))
+    ))
+
+
+def _synthesize_codec_candidates(
+    probe_bytes: bytes,
+    is_hevc: bool,
+    filename_hint: str,
+    tmp_dir: str,
+    cancel_check: Callable[[], bool] | None = None,
+    limit: int = 10,
+) -> list[tuple[bytes, int, int, bool]]:
+    """x264 SEI 또는 파일명/표준 블루레이 크롭 프리셋 기반으로 avcC/hvcC 박스를 합성한다."""
+    if not shutil.which("ffmpeg"):
+        return []
+    _check_cancel(cancel_check)
+    opts: dict[str, str] = {}
+    sei_idx = probe_bytes.find(b"x264 - core ")
+    if sei_idx != -1:
+        sei_end = probe_bytes.find(b"\x00", sei_idx, min(len(probe_bytes), sei_idx + 2048))
+        sei_txt = probe_bytes[sei_idx:sei_end if sei_end != -1 else sei_idx + 512].decode("ascii", errors="ignore")
+        if "options:" in sei_txt:
+            for tok in sei_txt.split("options:", 1)[1].split():
+                if "=" in tok:
+                    k, v = tok.split("=", 1)
+                    opts[k.strip()] = v.strip()
+
+    resolutions = _guess_resolutions_from_filename(filename_hint)[:limit]
+    candidates: list[tuple[bytes, int, int, bool]] = []
+
+    if is_hevc:
+        pix_fmts = ["yuv420p", "yuv420p10le"]
+        for pix in pix_fmts:
+            for w, h in resolutions[:6]:
+                _check_cancel(cancel_check)
+                synth_mp4 = os.path.join(tmp_dir, f".hevc_synth_{w}x{h}_{pix}.mp4")
+                try:
+                    r = _run_ffmpeg(
+                        [
+                            "ffmpeg", "-y", "-v", "error",
+                            "-f", "lavfi", "-i", f"color=c=black:s={w}x{h}:r=24:d=0.1",
+                            "-frames:v", "1", "-c:v", "libx265", "-pix_fmt", pix,
+                            "-x265-params", "log-level=error", synth_mp4,
+                        ],
+                        timeout=20,
+                        cancel_check=cancel_check,
+                    )
+                    if r.returncode == 0 and os.path.isfile(synth_mp4):
+                        with open(synth_mp4, "rb") as sf:
+                            raw = sf.read()
+                        idx = raw.find(b"hvcC")
+                        if idx >= 4:
+                            bsz = struct.unpack(">I", raw[idx - 4:idx])[0]
+                            hvcc_box = raw[idx - 4:idx - 4 + bsz]
+                            candidates.append((hvcc_box, w, h, True))
+                except JobCancelledError:
+                    raise
+                except Exception:
+                    continue
+                finally:
+                    if os.path.exists(synth_mp4):
+                        try:
+                            os.remove(synth_mp4)
+                        except OSError:
+                            pass
+        return candidates
+
+    x264_params = []
+    for key in ("cabac", "ref", "bframes", "b_pyramid", "deblock", "8x8dct", "weightp"):
+        if key in opts:
+            x264_params.append(f"{key.replace('_', '-')}={opts[key]}")
+    profiles = (
+        ["high" if opts.get("8x8dct", "1") == "1" else ("main" if opts.get("cabac", "1") == "1" else "baseline")]
+        if opts else ["high", "main"]
+    )
+    for prof in profiles:
+        for w, h in resolutions:
+            _check_cancel(cancel_check)
+            synth_mp4 = os.path.join(tmp_dir, f".x264_synth_{prof}_{w}x{h}.mp4")
+            try:
+                cmd = [
+                    "ffmpeg", "-y", "-v", "error",
+                    "-f", "lavfi", "-i", f"color=c=black:s={w}x{h}:r=24:d=0.1",
+                    "-frames:v", "1", "-c:v", "libx264", "-profile:v", prof, "-pix_fmt", "yuv420p",
+                ]
+                if x264_params:
+                    cmd += ["-x264-params", ":".join(x264_params)]
+                cmd += [synth_mp4]
+                r = _run_ffmpeg(cmd, timeout=15, cancel_check=cancel_check)
+                if r.returncode == 0 and os.path.isfile(synth_mp4):
+                    with open(synth_mp4, "rb") as sf:
+                        parsed = extract_avcc_from_mp4_head(sf.read())
+                    if parsed:
+                        candidates.append((parsed[0], parsed[1], parsed[2], False))
+            except JobCancelledError:
+                raise
+            except Exception:
+                continue
+            finally:
+                if os.path.exists(synth_mp4):
+                    try:
+                        os.remove(synth_mp4)
+                    except OSError:
+                        pass
+    return candidates
+
+
+def _recover_mkv_dynamic(
+    src_path: str,
+    tmp_out: str,
+    osize: int,
+    enclen: int,
+    cancel_check: Callable[[], bool] | None = None,
+) -> str:
+    """Cluster/BlockGroup/HVCC·AVCC/다중 오디오를 동적으로 탐색·조립해 MKV를 복원한다."""
+    _check_cancel(cancel_check)
+    fname = Path(src_path).name
     with open(src_path, "rb") as src:
-        # 1. Search [enclen .. min(osize, enclen + 64MB)] for valid Cluster 0x1F43B675
+        # 1. [enclen .. min(osize, enclen + 64MB)]에서 유효한 첫 Cluster(0x1F43B675) 탐색
         src.seek(enclen)
         head_scan = src.read(min(64 * 1024 * 1024, max(0, osize - enclen)))
         first_cluster_rel = -1
@@ -989,60 +1566,120 @@ def _recover_mkv_dynamic(src_path: str, tmp_out: str, osize: int, enclen: int) -
             if idx == -1:
                 break
             el = _parse_ebml_elem(head_scan, idx, len(head_scan))
-            if el and el[0] == 0x1F43B675 and 64 < el[2] < 64 * 1024 * 1024:
-                # Confirm Timecode element (0xE7) near Cluster start
-                sub = head_scan[el[3]:min(el[3] + 32, el[4])]
-                if sub[:1] == b"\xe7":
+            if el and el[0] == 0x1F43B675 and 64 < el[2] < 512 * 1024 * 1024:
+                # Timestamp(0xE7)이 PrevSize(0xAB)/Position(0xA7) 뒤에 올 수 있으므로 앞 64B 검사
+                if b"\xe7" in head_scan[el[3]:min(el[3] + 64, el[4])]:
                     first_cluster_rel = idx
                     break
             pos = idx + 1
 
         if first_cluster_rel == -1:
-            raise ValueError("Matroska Cluster not found past encrypted header")
+            raise UnrecoverableFormatError("Matroska Cluster not found past encrypted header")
 
         cluster_start = enclen + first_cluster_rel
 
-        # 2. Check for trailing Cues (0x1C53BB6B) near EOF to avoid reading non-cluster tail
+        # 2. 말단 Cues(0x1C53BB6B) 유효 위치 확인
         tail_read = min(16 * 1024 * 1024, osize - cluster_start)
         src.seek(osize - tail_read)
         tail_buf = src.read(tail_read)
-        cues_idx = tail_buf.rfind(b"\x1c\x53\xbb\x6b")
-        cues_off = (osize - tail_read + cues_idx) if cues_idx != -1 else osize
+        cues_off = osize
+        c_pos = len(tail_buf)
+        while c_pos > 0:
+            cues_idx = tail_buf.rfind(b"\x1c\x53\xbb\x6b", 0, c_pos)
+            if cues_idx == -1:
+                break
+            cel_top = _parse_ebml_elem(tail_buf, cues_idx, len(tail_buf))
+            if cel_top and cel_top[0] == 0x1C53BB6B and tail_buf[cel_top[3]:cel_top[3] + 1] == b"\xbb":
+                cues_off = osize - tail_read + cues_idx
+                break
+            c_pos = cues_idx
 
-        # 3. Walk up to 40MB from cluster_start to inspect active track numbers + find keyframe cluster + codec payloads
+        # 3. Cluster들 순회: SimpleBlock(0xA3) + BlockGroup(0xA0->0xA1, 0xFB 부재=키프레임) 수집
         src.seek(cluster_start)
-        scan = src.read(min(40 * 1024 * 1024, cues_off - cluster_start))
+        scan = src.read(min(64 * 1024 * 1024, max(0, cues_off - cluster_start)))
         track_samples: dict[int, list[bytes]] = {}
-        kf_cluster_off = cluster_start
-        found_kf = False
+        track_block_groups: dict[int, bool] = {}
+        first_kf_cluster_by_track: dict[int, int] = {}
         cur_p = 0
         while cur_p + 8 < len(scan):
+            _check_cancel(cancel_check)
             el = _parse_ebml_elem(scan, cur_p, len(scan))
             if not el or el[0] != 0x1F43B675:
-                break
+                nxt = scan.find(b"\x1F\x43\xB6\x75", cur_p + 1)
+                if nxt == -1:
+                    break
+                cur_p = nxt
+                continue
+            cluster_abs_off = cluster_start + cur_p
             cp = el[3]
             while cp + 4 < el[4]:
                 cel = _parse_ebml_elem(scan, cp, el[4])
                 if not cel:
                     break
                 ceid, _, _, cd0, cd1 = cel
+                blk_slices: list[tuple[int, int, bool, bool]] = []
                 if ceid == 0xA3 and cd0 + 4 < cd1:
-                    trk, tw = _read_vint(scan, cd0)
-                    if trk:
-                        flags = scan[cd0 + tw + 2] if cd0 + tw + 2 < cd1 else 0
-                        payload = scan[cd0 + tw + 3:cd1]
+                    flags = scan[cd0 + 1 + 2] if cd0 + 3 < cd1 else 0  # tentative updated after tw
+                    blk_slices.append((cd0, cd1, False, bool(flags)))
+                elif ceid == 0xA0 and cd0 + 4 < cd1:
+                    gp = cd0
+                    has_ref = False
+                    blk_range = None
+                    while gp + 2 < cd1:
+                        gel = _parse_ebml_elem(scan, gp, cd1)
+                        if not gel:
+                            break
+                        if gel[0] == 0xA1 and gel[3] + 4 < gel[4]:
+                            blk_range = (gel[3], gel[4])
+                        elif gel[0] == 0xFB:
+                            has_ref = True
+                        gp = gel[4]
+                    if blk_range:
+                        blk_slices.append((blk_range[0], blk_range[1], True, not has_ref))
+
+                for b0, b1, is_bg, bg_kf in blk_slices:
+                    trk, tw = _read_vint(scan, b0)
+                    if trk and b0 + tw + 3 <= b1:
+                        flags = scan[b0 + tw + 2]
+                        raw_payload = scan[b0 + tw + 3:b1]
+                        is_kf = bg_kf if is_bg else bool(flags & 0x80)
+                        if is_bg:
+                            track_block_groups[trk] = True
+                        unwrapped = _unwrap_mkv_first_frame(raw_payload, flags)
                         lst = track_samples.setdefault(trk, [])
-                        if len(lst) < 5:
-                            lst.append(payload)
-                        if trk == 1 and not found_kf and (flags & 0x80):
-                            kf_cluster_off = cluster_start + cur_p
-                            found_kf = True
+                        if len(lst) < 12:
+                            lst.append(unwrapped)
+                        if is_kf and trk not in first_kf_cluster_by_track:
+                            first_kf_cluster_by_track[trk] = cluster_abs_off
                 cp = cd1
             cur_p = el[4]
-            if found_kf and len(track_samples) >= 2 and cur_p > 512 * 1024:
+            if cur_p > 4 * 1024 * 1024 and first_kf_cluster_by_track and len(track_samples) >= 2:
                 break
 
-        # 4. Inspect tracks & build TrackEntry elements dynamically
+        if not track_samples:
+            raise ValueError("No valid Matroska track blocks extracted from clusters")
+
+        # 4. 비디오 트랙 자동 판별 (트랙 번호 1 고정 가정 제거)
+        video_tno = None
+        best_codec = ("unknown", None, 1920, 1080)
+        for tno in sorted(track_samples.keys()):
+            detected = _detect_video_codec_from_nals(track_samples[tno], filename_hint=fname)
+            if detected[0] in ("hevc", "avc"):
+                if detected[1] is not None:
+                    video_tno = tno
+                    best_codec = detected
+                    break
+                if video_tno is None:
+                    video_tno = tno
+                    best_codec = detected
+
+        if video_tno is None:
+            video_tno = sorted(track_samples.keys())[0]
+            best_codec = _detect_video_codec_from_nals(track_samples[video_tno], filename_hint=fname)
+
+        codec_kind, priv, vid_w, vid_h = best_codec
+        kf_cluster_off = first_kf_cluster_by_track.get(video_tno, cluster_start)
+
         ebml = _mkv_elem(
             "1a45dfa3",
             _mkv_uint("4286", 1) + _mkv_uint("42f7", 1) + _mkv_uint("42f2", 4)
@@ -1053,123 +1690,182 @@ def _recover_mkv_dynamic(src_path: str, tmp_out: str, osize: int, enclen: int) -
             "1549a966",
             _mkv_uint("2ad7b1", 1000000) + _mkv_str("4d80", "libebml") + _mkv_str("5741", "nsm-recovery"),
         )
-        trks = bytearray()
-
-        for tno in sorted(track_samples.keys()):
-            samples = track_samples[tno]
-            if tno == 1:
-                codec_kind, priv, vid_w, vid_h = _detect_video_codec_from_nals(samples[0] if samples else b"")
-                if codec_kind == "hevc" and priv:
-                    vid_elems = (
-                        _mkv_uint("d7", 1) + _mkv_uint("73c5", 1001) + _mkv_uint("83", 1)
-                        + _mkv_str("86", "V_MPEGH/ISO/HEVC") + _mkv_elem("63a2", priv)
-                        + _mkv_elem("e0", _mkv_uint("b0", vid_w) + _mkv_uint("ba", vid_h))
-                    )
-                elif codec_kind == "avc" and priv:
-                    vid_elems = (
-                        _mkv_uint("d7", 1) + _mkv_uint("73c5", 1001) + _mkv_uint("83", 1)
-                        + _mkv_str("86", "V_MPEG4/ISO/AVC") + _mkv_elem("63a2", priv)
-                        + _mkv_elem("e0", _mkv_uint("b0", vid_w) + _mkv_uint("ba", vid_h))
-                    )
-                else:
-                    vid_elems = (
-                        _mkv_uint("d7", 1) + _mkv_uint("73c5", 1001) + _mkv_uint("83", 1)
-                        + _mkv_str("86", "V_MPEG4/ISO/AVC")
-                        + _mkv_elem("e0", _mkv_uint("b0", vid_w) + _mkv_uint("ba", vid_h))
-                    )
-                trks.extend(_mkv_elem("ae", vid_elems))
-            else:
-                first = samples[0] if samples else b""
-                if first[:2] == b"\x0b\x77":
-                    # Distinguish AC-3 vs E-AC-3 (bsid > 10 in byte 5 >> 3)
-                    bsid = (first[5] >> 3) if len(first) > 5 else 8
-                    codec_id = "A_EAC3" if bsid > 10 else "A_AC3"
-                    chans = 6 if bsid > 10 else 2
-                    trks.extend(_mkv_elem("ae", (
-                        _mkv_uint("d7", tno) + _mkv_uint("73c5", 1000 + tno) + _mkv_uint("83", 2)
-                        + _mkv_str("86", codec_id)
-                        + _mkv_elem("e1", _mkv_float("b5", 48000.0) + _mkv_uint("9f", chans))
-                    )))
-                elif len(first) >= 2 and first[0] == 0x78 and first[1] in (0x9C, 0xDA, 0x01):
-                    # zlib compressed PGS subtitle
-                    comp_zlib = _mkv_elem("6d80", _mkv_elem("6240", _mkv_elem("5034", _mkv_uint("4254", 0))))
-                    trks.extend(_mkv_elem("ae", (
-                        _mkv_uint("d7", tno) + _mkv_uint("73c5", 1000 + tno) + _mkv_uint("83", 0x11)
-                        + _mkv_str("86", "S_HDMV/PGS") + comp_zlib
-                    )))
-                else:
-                    trks.extend(_mkv_elem("ae", (
-                        _mkv_uint("d7", tno) + _mkv_uint("73c5", 1000 + tno) + _mkv_uint("83", 2)
-                        + _mkv_str("86", "A_AAC")
-                        + _mkv_elem("e1", _mkv_float("b5", 48000.0) + _mkv_uint("9f", 2))
-                    )))
-
-        tracks = _mkv_elem("1654ae6b", bytes(trks))
         seg_hdr = bytes.fromhex("1853806701ffffffffffffff")
 
+        def build_mkv_header(v_kind: str, v_priv: bytes | None, vw: int, vh: int) -> bytes:
+            t_buf = bytearray()
+            for tno in sorted(track_samples.keys()):
+                if tno == video_tno:
+                    c_str = "V_MPEGH/ISO/HEVC" if v_kind == "hevc" else "V_MPEG4/ISO/AVC"
+                    vid_elems = _mkv_uint("d7", tno) + _mkv_uint("73c5", 1000 + tno) + _mkv_uint("83", 1) + _mkv_str("86", c_str)
+                    if v_priv:
+                        vid_elems += _mkv_elem("63a2", v_priv)
+                    vid_elems += _mkv_elem("e0", _mkv_uint("b0", vw) + _mkv_uint("ba", vh))
+                    t_buf.extend(_mkv_elem("ae", vid_elems))
+                else:
+                    aux = _build_mkv_aux_track_entry(tno, track_samples[tno], track_block_groups.get(tno, False))
+                    if aux:
+                        t_buf.extend(aux)
+            return ebml + seg_hdr + info + _mkv_elem("1654ae6b", bytes(t_buf))
+
+        # Out-of-band CodecPrivate가 누락된 경우 SEI/프리셋 1-Cluster 미니 MKV 프로브 수행
+        if priv is None and codec_kind in ("hevc", "avc"):
+            tmp_dir = os.path.dirname(tmp_out) or "/tmp"
+            probe_blob = b"".join(track_samples[video_tno][:4])
+            cands = _synthesize_codec_candidates(
+                probe_blob, is_hevc=(codec_kind == "hevc"), filename_hint=fname, tmp_dir=tmp_dir, cancel_check=cancel_check
+            )
+            rel_kf = max(0, kf_cluster_off - cluster_start)
+            mini_clusters = scan[rel_kf:min(len(scan), rel_kf + 2 * 1024 * 1024)]
+            mini_mkv = tmp_out + ".mini.mkv"
+            try:
+                for c_box, cw, ch, c_hevc in cands:
+                    _check_cancel(cancel_check)
+                    c_priv = c_box[8:]
+                    with open(mini_mkv, "wb") as mmf:
+                        mmf.write(build_mkv_header("hevc" if c_hevc else "avc", c_priv, cw, ch))
+                        mmf.write(mini_clusters)
+                    rp = _run_ffmpeg(
+                        ["ffmpeg", "-v", "error", "-xerror", "-i", mini_mkv, "-frames:v", "1", "-f", "null", "-"],
+                        timeout=15,
+                        cancel_check=cancel_check,
+                    )
+                    if rp.returncode == 0 and not rp.stderr.strip():
+                        priv, vid_w, vid_h = c_priv, cw, ch
+                        codec_kind = "hevc" if c_hevc else "avc"
+                        break
+            finally:
+                if os.path.exists(mini_mkv):
+                    try:
+                        os.remove(mini_mkv)
+                    except OSError:
+                        pass
+
+        header_bytes = build_mkv_header(codec_kind, priv, vid_w, vid_h)
         raw_mkv = tmp_out + ".raw.mkv"
         try:
             with open(raw_mkv, "wb") as dst:
-                dst.write(ebml + seg_hdr + info + tracks)
+                dst.write(header_bytes)
                 src.seek(kf_cluster_off)
-                _copy_range(src, dst, cues_off - kf_cluster_off)
+                _copy_range(src, dst, cues_off - kf_cluster_off, cancel_check=cancel_check)
 
-            r = subprocess.run(
-                ["ffmpeg", "-y", "-v", "error", "-i", raw_mkv, "-map", "0", "-c", "copy", "-f", "matroska", tmp_out],
-                capture_output=True, text=True, timeout=900,
-            )
-            if r.returncode == 0 and os.path.exists(tmp_out) and os.path.getsize(tmp_out) > 64 * 1024:
-                return f"mkv_dynamic_remux(tracks={len(track_samples)}, kf_off={kf_cluster_off})"
-            shutil.move(raw_mkv, tmp_out)
-            return f"mkv_raw(tracks={len(track_samples)}, kf_off={kf_cluster_off})"
+            remux_attempts = [
+                ["ffmpeg", "-y", "-v", "error", "-fflags", "+genpts", "-i", raw_mkv, "-map", "0", "-c", "copy", "-f", "matroska", tmp_out],
+                ["ffmpeg", "-y", "-v", "error", "-fflags", "+genpts", "-i", raw_mkv, "-map", "0:v:0", "-map", "0:a?", "-dn", "-sn", "-c", "copy", "-f", "matroska", tmp_out],
+                ["ffmpeg", "-y", "-v", "error", "-fflags", "+genpts", "-i", raw_mkv, "-map", "0:v:0", "-c", "copy", "-f", "matroska", tmp_out],
+            ]
+            for cmd in remux_attempts:
+                r = _run_ffmpeg(cmd, timeout=900, cancel_check=cancel_check)
+                if r.returncode == 0 and os.path.exists(tmp_out) and os.path.getsize(tmp_out) > 64 * 1024:
+                    return f"mkv_dynamic_remux(tracks={len(track_samples)}, v={video_tno}/{codec_kind}, kf_off={kf_cluster_off})"
+            if priv is not None:
+                shutil.move(raw_mkv, tmp_out)
+                return f"mkv_raw(tracks={len(track_samples)}, v={video_tno}/{codec_kind}, kf_off={kf_cluster_off})"
+            raise RuntimeError(f"MKV remux failed and no CodecPrivate recovered (v={video_tno}/{codec_kind})")
         finally:
             if os.path.exists(raw_mkv):
-                os.remove(raw_mkv)
+                try:
+                    os.remove(raw_mkv)
+                except OSError:
+                    pass
 
 
-def _recover_stream_salvage(src_path: str, tmp_out: str, osize: int, enclen: int, ext: str) -> str:
-    """Fallback stream salvage for MPEG-TS / AVI / CCTV fragments past enclen."""
+def _recover_stream_salvage(
+    src_path: str,
+    tmp_out: str,
+    osize: int,
+    enclen: int,
+    ext: str,
+    cancel_check: Callable[[], bool] | None = None,
+) -> str:
+    """MPEG-TS / AVI / CCTV Raw Annex-B 스트림 꼬리 복구 엔진."""
+    _check_cancel(cancel_check)
     raw_tail = tmp_out + ".tail.bin"
     try:
         with open(src_path, "rb") as src:
             src.seek(enclen)
-            head = src.read(min(2 * 1024 * 1024, max(0, osize - enclen)))
+            head = src.read(min(8 * 1024 * 1024, max(0, osize - enclen)))
             start_off = enclen
-            # Check for MPEG-TS sync (0x47 every 188B)
+            detected_raw_fmt: str | None = None
+
+            # 1. MPEG-TS 188B syncword (0x47)
             ts_off = head.find(b"\x47")
             while ts_off != -1 and ts_off + 376 < len(head):
                 if head[ts_off + 188] == 0x47 and head[ts_off + 376] == 0x47:
                     start_off = enclen + ts_off
+                    detected_raw_fmt = "mpegts"
                     break
                 ts_off = head.find(b"\x47", ts_off + 1)
 
+            # 2. CCTV Raw Annex-B H.264/HEVC start-code fallback (e.g. 26M00S.mp4.nsm)
+            if detected_raw_fmt is None:
+                pos = 0
+                while True:
+                    idx = head.find(b"\x00\x00\x01", pos)
+                    if idx == -1 or idx + 4 >= len(head):
+                        break
+                    sc_off = idx - 1 if idx > 0 and head[idx - 1] == 0 else idx
+                    b0 = head[idx + 3]
+                    b1 = head[idx + 4]
+                    h264_t = b0 & 0x1F
+                    hevc_t = (b0 >> 1) & 0x3F
+                    if (b0 & 0x80) == 0:
+                        if h264_t in (7, 8, 5) and b"\x00\x00\x01" in head[idx + 4:idx + 512]:
+                            start_off = enclen + sc_off
+                            detected_raw_fmt = "h264"
+                            break
+                        if hevc_t in (32, 33, 19, 20, 21) and (b1 & 0x07) != 0 and b"\x00\x00\x01" in head[idx + 4:idx + 512]:
+                            start_off = enclen + sc_off
+                            detected_raw_fmt = "hevc"
+                            break
+                    pos = idx + 3
+
             with open(raw_tail, "wb") as dst:
                 src.seek(start_off)
-                _copy_range(src, dst, osize - start_off)
+                _copy_range(src, dst, osize - start_off, cancel_check=cancel_check)
 
         fmt = "matroska" if ext == ".mkv" else ("mpegts" if ext in (".ts", ".m2ts") else "mp4")
-        r = subprocess.run(
-            ["ffmpeg", "-y", "-v", "error", "-err_detect", "ignore_err", "-i", raw_tail, "-c", "copy", "-f", fmt, tmp_out],
-            capture_output=True, text=True, timeout=600,
-        )
-        if r.returncode == 0 and os.path.exists(tmp_out) and os.path.getsize(tmp_out) > 4096:
-            return f"stream_salvage_{fmt}"
-        raise RuntimeError(f"FFmpeg stream salvage failed: {r.stderr[:200]}")
+        attempts: list[tuple[list[str], str]] = []
+        if detected_raw_fmt in ("h264", "hevc"):
+            alt = "hevc" if detected_raw_fmt == "h264" else "h264"
+            for raw_fmt in (detected_raw_fmt, alt):
+                attempts.append((
+                    ["ffmpeg", "-y", "-v", "error", "-fflags", "+genpts", "-f", raw_fmt, "-i", raw_tail, "-c", "copy", "-movflags", "+faststart", "-f", fmt, tmp_out],
+                    f"stream_salvage_annexb_{raw_fmt}_{fmt}",
+                ))
+        else:
+            attempts.append((
+                ["ffmpeg", "-y", "-v", "error", "-err_detect", "ignore_err", "-i", raw_tail, "-c", "copy", "-f", fmt, tmp_out],
+                f"stream_salvage_{fmt}",
+            ))
+
+        last_err = ""
+        for cmd, tag in attempts:
+            r = _run_ffmpeg(cmd, timeout=600, cancel_check=cancel_check)
+            if r.returncode == 0 and os.path.exists(tmp_out) and os.path.getsize(tmp_out) > 4096:
+                return tag
+            last_err = r.stderr[:200]
+        raise RuntimeError(f"FFmpeg stream salvage failed: {last_err}")
     finally:
         if os.path.exists(raw_tail):
-            os.remove(raw_tail)
+            try:
+                os.remove(raw_tail)
+            except OSError:
+                pass
 
 
-def verify_video_file(fpath: str) -> dict:
+def verify_video_file(fpath: str, cancel_check: Callable[[], bool] | None = None) -> dict:
     """Verify video integrity via ffprobe + 3-point ffmpeg decode (start, mid, tail)."""
-    pr = subprocess.run(
+    _check_cancel(cancel_check)
+    pr = _run_ffmpeg(
         [
             "ffprobe", "-v", "error",
             "-show_entries", "stream=index,codec_type,codec_name,width,height,r_frame_rate,channels,sample_rate",
             "-show_entries", "format=duration,size",
             "-of", "json", fpath,
         ],
-        capture_output=True, text=True, timeout=60,
+        timeout=60,
+        cancel_check=cancel_check,
     )
     if pr.returncode != 0:
         return {"ok": False, "detail": f"ffprobe failed: {pr.stderr.strip()[:200]}"}
@@ -1187,7 +1883,7 @@ def verify_video_file(fpath: str) -> dict:
         if ss > 0:
             cmd += ["-ss", f"{ss:.2f}"]
         cmd += ["-i", fpath, "-t", "3", "-map", "0:v?", "-map", "0:a?", "-f", "null", "-"]
-        dr = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+        dr = _run_ffmpeg(cmd, timeout=120, cancel_check=cancel_check)
         if dr.returncode != 0:
             all_ok = False
             err_hint = dr.stderr.strip().splitlines()[0][:60] if dr.stderr.strip() else ""
@@ -1197,63 +1893,28 @@ def verify_video_file(fpath: str) -> dict:
     return {"ok": all_ok, "duration": round(dur, 2), "streams": streams, "detail": detail}
 
 
-def _synthesize_avcc_from_x264_sei(src_path: str, osize: int, enclen: int, tmp_dir: str) -> list[tuple[bytes, int, int]]:
-    """Parse x264 SEI options inside mdat and synthesize candidate avcC boxes via libx264."""
-    if not shutil.which("ffmpeg"):
-        return []
+def _synthesize_avcc_from_x264_sei(
+    src_path: str,
+    osize: int,
+    enclen: int,
+    tmp_dir: str,
+    mdat_off: int | None = None,
+    cancel_check: Callable[[], bool] | None = None,
+) -> list[tuple[bytes, int, int]]:
+    """Parse x264 SEI options inside mdat (starting from mdat_off) and synthesize candidate avcC boxes."""
+    seek_off = mdat_off if (mdat_off is not None and mdat_off >= enclen) else enclen
     try:
         with open(src_path, "rb") as f:
-            f.seek(enclen)
-            probe = f.read(min(4 * 1024 * 1024, max(0, osize - enclen)))
+            f.seek(seek_off)
+            probe = f.read(min(4 * 1024 * 1024, max(0, osize - seek_off)))
     except OSError:
         return []
-
-    sei_idx = probe.find(b"x264 - core ")
-    if sei_idx == -1:
+    if b"x264 - core " not in probe:
         return []
-    sei_end = probe.find(b"\x00", sei_idx, min(len(probe), sei_idx + 2048))
-    sei_txt = probe[sei_idx:sei_end if sei_end != -1 else sei_idx + 512].decode("ascii", errors="ignore")
-
-    opts: dict[str, str] = {}
-    if "options:" in sei_txt:
-        for tok in sei_txt.split("options:", 1)[1].split():
-            if "=" in tok:
-                k, v = tok.split("=", 1)
-                opts[k.strip()] = v.strip()
-
-    x264_params = []
-    for key in ("cabac", "ref", "bframes", "b_pyramid", "deblock", "8x8dct", "weightp"):
-        if key in opts:
-            x264_params.append(f"{key.replace('_', '-')}={opts[key]}")
-    profile = "high" if opts.get("8x8dct", "1") == "1" else ("main" if opts.get("cabac", "1") == "1" else "baseline")
-
-    candidates: list[tuple[bytes, int, int]] = []
-    for w, h in ((1920, 1080), (1280, 720), (1440, 1080), (3840, 2160)):
-        synth_mp4 = os.path.join(tmp_dir, f".x264_synth_{w}x{h}.mp4")
-        try:
-            cmd = [
-                "ffmpeg", "-y", "-v", "error",
-                "-f", "lavfi", "-i", f"color=c=black:s={w}x{h}:r=30:d=0.1",
-                "-frames:v", "1", "-c:v", "libx264", "-profile:v", profile, "-pix_fmt", "yuv420p",
-            ]
-            if x264_params:
-                cmd += ["-x264-params", ":".join(x264_params)]
-            cmd += [synth_mp4]
-            r = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
-            if r.returncode == 0 and os.path.isfile(synth_mp4):
-                with open(synth_mp4, "rb") as sf:
-                    parsed = extract_avcc_from_mp4_head(sf.read())
-                if parsed:
-                    candidates.append(parsed)
-        except Exception:
-            continue
-        finally:
-            if os.path.exists(synth_mp4):
-                try:
-                    os.remove(synth_mp4)
-                except OSError:
-                    pass
-    return candidates
+    cands = _synthesize_codec_candidates(
+        probe, is_hevc=False, filename_hint=Path(src_path).name, tmp_dir=tmp_dir, cancel_check=cancel_check
+    )
+    return [(box, w, h) for box, w, h, _ in cands]
 
 
 def recover_and_verify_video(
@@ -1263,18 +1924,28 @@ def recover_and_verify_video(
     enc_len: int,
     orig_ext: str,
     sibling_head_bytes: bytes | None = None,
+    cancel_check: Callable[[], bool] | None = None,
 ) -> tuple[str, dict]:
     """Recover an encrypted video container (.mp4/.mov/.mkv/.avi/.ts) and verify via FFmpeg."""
+    _check_cancel(cancel_check)
+    if orig_size <= enc_len + 512:
+        raise UnrecoverableFormatError(f"암호화 길이({enc_len}B) 이후 유효 동영상 데이터가 부족합니다.")
     ext = orig_ext.lower()
+    fname = Path(src_nsm_path).name
+    tmp_dir = os.path.dirname(out_path) or "/tmp"
+    method = ""
+
     if ext == ".mkv":
         try:
-            method = _recover_mkv_dynamic(src_nsm_path, out_path, orig_size, enc_len)
+            method = _recover_mkv_dynamic(src_nsm_path, out_path, orig_size, enc_len, cancel_check=cancel_check)
+        except (JobCancelledError, UnrecoverableFormatError):
+            raise
         except Exception:
-            method = _recover_stream_salvage(src_nsm_path, out_path, orig_size, enc_len, ext)
+            method = _recover_stream_salvage(src_nsm_path, out_path, orig_size, enc_len, ext, cancel_check=cancel_check)
     elif ext in (".mp4", ".mov", ".m4v", ".3gp"):
         with open(src_nsm_path, "rb") as f:
             f.seek(enc_len)
-            probe_head = f.read(min(8 * 1024 * 1024, max(0, orig_size - enc_len)))
+            probe_head = f.read(min(32 * 1024 * 1024, max(0, orig_size - enc_len)))
             stco_pos = probe_head.find(b"stco")
             if stco_pos == -1:
                 stco_pos = probe_head.find(b"co64")
@@ -1283,38 +1954,76 @@ def recover_and_verify_video(
 
         if not is_faststart:
             try:
-                method = _recover_tail_moov(src_nsm_path, out_path, orig_size, enc_len)
+                method = _recover_tail_moov(src_nsm_path, out_path, orig_size, enc_len, cancel_check=cancel_check)
+            except JobCancelledError:
+                raise
             except Exception:
-                method = _recover_stream_salvage(src_nsm_path, out_path, orig_size, enc_len, ext)
+                method = _recover_stream_salvage(src_nsm_path, out_path, orig_size, enc_len, ext, cancel_check=cancel_check)
         else:
+            layout = _extract_faststart_layout(src_nsm_path, orig_size, enc_len)
             sib = find_sibling_avcc(src_nsm_path, sibling_bytes=sibling_head_bytes)
             if sib:
                 avcc_box, w, h = sib
-                method = _recover_faststart_with_avcc(src_nsm_path, out_path, orig_size, enc_len, avcc_box, w, h)
+                method = _recover_faststart_with_avcc(
+                    src_nsm_path, out_path, orig_size, enc_len, avcc_box, w, h,
+                    cancel_check=cancel_check, layout=layout,
+                )
             else:
-                method = ""
                 try:
-                    method = _recover_faststart_inband_aud(src_nsm_path, out_path, orig_size, enc_len)
-                except Exception:
-                    # Fallback: parse x264 SEI options in mdat and synthesize matching avcC box
-                    sei_cands = _synthesize_avcc_from_x264_sei(
-                        src_nsm_path, orig_size, enc_len, os.path.dirname(out_path) or "/tmp"
+                    method = _recover_faststart_inband_aud(
+                        src_nsm_path, out_path, orig_size, enc_len, cancel_check=cancel_check
                     )
-                    for avcc_box, w, h in sei_cands:
-                        try:
-                            m_try = _recover_faststart_with_avcc(
-                                src_nsm_path, out_path, orig_size, enc_len, avcc_box, w, h
-                            )
-                            v_try = verify_video_file(out_path)
-                            if v_try.get("ok"):
-                                return m_try.replace("faststart_sibling_avcc", "faststart_x264_sei_synth"), v_try
-                        except Exception:
-                            continue
-                    method = _recover_stream_salvage(src_nsm_path, out_path, orig_size, enc_len, ext)
-    else:
-        method = _recover_stream_salvage(src_nsm_path, out_path, orig_size, enc_len, ext)
+                except JobCancelledError:
+                    raise
+                except Exception:
+                    # 1. mdat 첫 chunk/오프셋에서 x264 SEI 또는 4B NAL 코덱 판별
+                    mdat_off = layout["orig_mdat_off"]
+                    with open(src_nsm_path, "rb") as mf:
+                        mf.seek(mdat_off)
+                        mdat_probe = mf.read(min(4 * 1024 * 1024, max(0, orig_size - mdat_off)))
+                        first_chunk_off = layout["v_stco"][0] if layout["v_stco"] else (mdat_off + 8)
+                        mf.seek(first_chunk_off)
+                        s0_sz = layout["stsz_list"][0] if layout["stsz_list"] else 65536
+                        sample0 = mf.read(min(s0_sz, 256 * 1024))
 
-    verify = verify_video_file(out_path)
+                    det_kind, det_priv, dw, dh = _detect_video_codec_from_nals([sample0], filename_hint=fname)
+                    is_hevc = (det_kind == "hevc") or any(k in fname.lower() for k in ("x265", "hevc", "h265"))
+                    if det_priv is not None:
+                        cands = [(
+                            _box(b"hvcC" if is_hevc else b"avcC", det_priv),
+                            dw, dh, is_hevc,
+                        )]
+                    else:
+                        cands = _synthesize_codec_candidates(
+                            mdat_probe, is_hevc=is_hevc, filename_hint=fname, tmp_dir=tmp_dir, cancel_check=cancel_check
+                        )
+                        if not cands and is_hevc:
+                            cands = _synthesize_codec_candidates(
+                                mdat_probe, is_hevc=False, filename_hint=fname, tmp_dir=tmp_dir, cancel_check=cancel_check
+                            )
+
+                    # 2. 대용량 복사 전 1-GOP 미니 MP4(~2MB)로 초고속 검증 후 1회만 전체 복사
+                    has_sei = b"x264 - core " in mdat_probe
+                    matched_tag = "faststart_x264_sei_synth" if has_sei else "faststart_preset_probe"
+                    for c_box, cw, ch, c_hevc in cands:
+                        if _probe_faststart_mini_mp4(
+                            src_nsm_path, orig_size, layout, c_box, cw, ch, c_hevc, tmp_dir, cancel_check=cancel_check
+                        ):
+                            m_try = _recover_faststart_with_avcc(
+                                src_nsm_path, out_path, orig_size, enc_len, c_box, cw, ch,
+                                is_hevc=c_hevc, cancel_check=cancel_check, layout=layout,
+                            )
+                            v_try = verify_video_file(out_path, cancel_check=cancel_check)
+                            if v_try.get("ok"):
+                                return m_try.replace("faststart_sibling_", f"{matched_tag}_"), v_try
+
+                    method = _recover_stream_salvage(
+                        src_nsm_path, out_path, orig_size, enc_len, ext, cancel_check=cancel_check
+                    )
+    else:
+        method = _recover_stream_salvage(src_nsm_path, out_path, orig_size, enc_len, ext, cancel_check=cancel_check)
+
+    verify = verify_video_file(out_path, cancel_check=cancel_check)
     if not verify.get("ok"):
         raise RuntimeError(f"Video verification failed ({method}): {verify.get('detail')}")
     return method, verify

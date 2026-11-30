@@ -1,25 +1,25 @@
 {
-  "version": "2.1.0",
-  "build": "20261129-02",
-  "released_at": "2026-11-29 22:30 KST",
+  "version": "2.2.0",
+  "build": "20261130-01",
+  "released_at": "2026-11-30 12:00 KST",
   "name": "NSM 랜섬웨어 자동 복구 허브 (NSM Recovery Hub)",
-  "title": "NSM Recovery Hub v2.1.0 — 대용량 안정성·엔진 정밀도·쿼터 최적화 대규모 업그레이드",
-  "releaseNotes": "제미나이 카본 전수 감사 결과를 전량 반영하여 @eaDir 대소문자 구출, 격리 상대경로 보존, NAS/Google Drive 중복 보호, 16GB+ OOM 차단, Google Drive 벌크 폴더 캐싱, 64비트 co64·x264 SEI 합성, 비동기 대용량 스캔 및 CSV 리포트/실패 재시도 UX를 완성했습니다.",
+  "title": "NSM Recovery Hub v2.2.0 — MKV·MP4·CCTV 초정밀 포렌식 + WinZip AES·ZIP64·단독JPG·PDF ObjStm 대규모 업그레이드",
+  "releaseNotes": "야간 실전 대용량 작업에서 확인된 4B HVCC HEVC MKV·BlockGroup(0xA0)·다중 오디오(DTS/TrueHD/EAC3)·>4MB Faststart MP4(1-GOP 미니프로브)·CCTV Annex-B·ZIP64/WinZip AES(method=99)·단독 EXIF JPEG·PDF /ObjStm·즉시 취소 폴링 및 20,000건 스캔/상세 필터 UX를 전수 반영했습니다.",
   "features": [
     {
-      "icon": "🛡️",
-      "title": "데이터 안전성 & 정확도 P0 4대 결함 완전 해결",
-      "desc": "소형 사진 @eaDir 대소문자 무시 구출 승격, 격리(.nsm_quarantine) 하위폴더 구조 보존, NAS 기존 파일 보호·GDrive MD5 중복 업로드 생략, 복구 가능 항목 정밀 큐잉 및 전 페이지 선택을 적용했습니다."
+      "icon": "🎬",
+      "title": "MKV 4B HVCC·BlockGroup·다중 코덱 + MP4 32MB·1-GOP 미니프로브 & CCTV Annex-B",
+      "desc": "4B 길이 프리픽스 HEVC/H.264 NAL 파싱, BlockGroup(0xA0) 키프레임, DTS/TrueHD/PGS/ASS 트랙, Faststart 32MB 탐색 및 선두 1-GOP(2MB) 고속 프로브로 대용량 영상 복원율을 획기적으로 끌어올렸습니다."
+    },
+    {
+      "icon": "📦",
+      "title": "ZIP64·WinZip AES(99) 원본 보존 + 단독 EXIF JPG & PDF /ObjStm 복원",
+      "desc": "WinZip AES·스파스 제로홀 스킵·ZIP64 EOCD·전진 PK0304 스캔을 구현하고, 형제 파일 없는 대용량 EXIF JPEG 카빙과 PDF 1.5+ 압축 객체 스트림(/ObjStm) 해제를 추가했습니다."
     },
     {
       "icon": "⚡",
-      "title": "3TB/20만 파일 대응 성능·메모리·API 쿼터 95% 최적화",
-      "desc": "비동기 NAS 스캔 분리, 60초 볼륨 캐시·SQLite 커넥션 누수 해소, 16GB+ 영상 O(1) 스트리밍 파싱, Google Drive 벌크 폴더 프리페치 및 형제 헤더 Job 캐싱을 구현했습니다."
-    },
-    {
-      "icon": "🧬",
-      "title": "카본 엔진 고도화 & 대량 운영 UX (CSV 내보내기 · 실패 재시도)",
-      "desc": "4GB+ MP4 co64 자동 승격, x264 SEI avcC 역합성, MKV 실제 SPS 해상도 적용, GDrive 상위 폴더/카테고리 필터·실시간 MB 전송률 및 작업 결과 CSV 저장/실패 재시도를 추가했습니다."
+      "title": "즉시 작업 취소·완료 항목 스킵·스캔 20,000건 & 상세 상태 필터 UX",
+      "desc": "FFmpeg/네트워크 즉시 취소(Popen 폴링), 이미 삭제·복구된 항목 스킵, GDrive 실크기 조회 재시도, 스레드별 독립 HTTP 세션, 스캔 상한 선택 및 모달 상태 필터(전체/성공/실패/불가)를 제공합니다."
     }
   ]
 }

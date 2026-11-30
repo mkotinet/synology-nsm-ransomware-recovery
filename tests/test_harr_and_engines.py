@@ -251,6 +251,251 @@ class TestHarrAndEngines(unittest.TestCase):
         self.assertTrue(ver["ok"])
         self.assertEqual((ver["width"], ver["height"]), (320, 240))
 
+    def test_mkv_4byte_hvcc_hevc_and_dts_blockgroup_helpers(self):
+        from app.engines.video_engine import (
+            _build_hvcc,
+            _build_mkv_aux_track_entry,
+            _detect_video_codec_from_nals,
+        )
+
+        # Synthetic 4-byte length-prefixed HVCC NAL chain (VPS=32, SPS=33, PPS=34, IDR=19)
+        vps = b"\x40\x01\x0c\x01\xff\xff\x01\x60\x00\x00\x03\x00\x90\x00\x00\x03\x00\x00\x03\x00\x78\x99\x98\x09"
+        # Simple 8-bit 1920x1080-like SPS + PPS header bytes
+        sps = b"\x42\x01\x01\x01\x60\x00\x00\x03\x00\x90\x00\x00\x03\x00\x00\x03\x00\x78\xa0\x03\xc0\x80\x10\xe5\x96\x56\x69"
+        pps = b"\x44\x01\xc1\x73\xd1\x89"
+        idr = b"\x26\x01\xaf\x00\x11\x22"
+        len4_sample = b"".join(struct.pack(">I", len(n)) + n for n in (vps, sps, pps, idr))
+
+        kind, priv, _, _ = _detect_video_codec_from_nals(len4_sample, filename_hint="Movie.1080p.x265.mkv")
+        self.assertEqual(kind, "hevc")
+        self.assertIsNotNone(priv)
+        hvcc_8 = _build_hvcc(vps, sps, pps, chroma_format_idc=1, bit_depth_luma_m8=0, bit_depth_chroma_m8=0)
+        hvcc_10 = _build_hvcc(vps, sps, pps, chroma_format_idc=1, bit_depth_luma_m8=2, bit_depth_chroma_m8=2)
+        self.assertEqual(hvcc_8[17:19], b"\xf8\xf8")
+        self.assertEqual(hvcc_10[17:19], b"\xfa\xfa")
+
+        dts_entry = _build_mkv_aux_track_entry(2, [b"\x7f\xfe\x80\x01\x00\x00"], had_block_group=False)
+        truehd_entry = _build_mkv_aux_track_entry(3, [b"\x00\x00\x00\x00\xf8\x72\x6f\xba\x00"], had_block_group=False)
+        ass_entry = _build_mkv_aux_track_entry(4, ["1,0,Default,,0,0,0,,안녕하세요, 자막 테스트".encode("utf-8")], had_block_group=True)
+        self.assertIn(b"A_DTS", dts_entry)
+        self.assertIn(b"A_TRUEHD", truehd_entry)
+        self.assertIn(b"S_TEXT/ASS", ass_entry)
+
+        if shutil.which("ffmpeg") and shutil.which("ffprobe"):
+            mkv_orig = self.tmp / "hevc_sample.mkv"
+            subprocess.run(
+                [
+                    "ffmpeg", "-y", "-v", "error",
+                    "-f", "lavfi", "-i", "testsrc=size=320x240:rate=24",
+                    "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000",
+                    "-t", "3.0", "-c:v", "libx265", "-pix_fmt", "yuv420p", "-c:a", "ac3",
+                    str(mkv_orig),
+                ],
+                check=True,
+            )
+            nsm_mkv = self.tmp / "hevc_sample.mkv.nsm"
+            nsm_mkv.write_bytes(make_harr_nsm(mkv_orig.read_bytes(), "mkv", enc_len=4096))
+            harr_mkv = parse_harr_footer_file(nsm_mkv)
+            out_mkv = self.tmp / "recovered_hevc.mkv"
+            method_m, ver_m = recover_and_verify_file(str(nsm_mkv), str(out_mkv), harr_mkv)
+            self.assertIn("mkv_", method_m)
+            self.assertTrue(ver_m["ok"])
+
+    def test_faststart_large_mdat_probe_and_cctv_annexb(self):
+        if not (shutil.which("ffmpeg") and shutil.which("ffprobe")):
+            self.skipTest("ffmpeg/ffprobe not installed")
+
+        # 1) Faststart MP4 with free padding so mdat starts > 4.5MB past enc_len, plus corrupted avcC
+        mp4_orig = self.tmp / "fast_big.mp4"
+        subprocess.run(
+            [
+                "ffmpeg", "-y", "-v", "error",
+                "-f", "lavfi", "-i", "testsrc=size=320x240:rate=24",
+                "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100",
+                "-t", "2.5", "-c:v", "libx264", "-g", "24", "-movflags", "+faststart",
+                "-pix_fmt", "yuv420p", "-c:a", "aac",
+                str(mp4_orig),
+            ],
+            check=True,
+        )
+        raw_mp4 = bytearray(mp4_orig.read_bytes())
+        mdat_pos = raw_mp4.find(b"mdat") - 4
+        pad_sz = 4 * 1024 * 1024 + 512 * 1024
+        # Build a clean file where stco/trak offsets shift by +pad_sz if needed:
+        # Easier & exact: insert 4.5MB inside moov udta BEFORE trak1, or encrypt 4KB covering avcC with stsc/stsz/stco shifted cleanly
+        from app.engines.video_engine import _shift_stco_box, _box, _iter_mp4_boxes
+        ftyp_end = raw_mp4.find(b"moov") - 4
+        ftyp_b = bytes(raw_mp4[:ftyp_end])
+        moov_b = bytes(raw_mp4[ftyp_end:mdat_pos])
+        free_b = _box(b"free", b"\x00" * (pad_sz - 8))
+        new_moov_inner = bytearray()
+        for btp, p, p_in, b_end in _iter_mp4_boxes(moov_b, 8, len(moov_b)):
+            if btp == b"trak":
+                new_moov_inner.extend(_shift_stco_box(moov_b[p:b_end], pad_sz))
+            else:
+                new_moov_inner.extend(moov_b[p:b_end])
+        new_moov = _box(b"moov", bytes(new_moov_inner))
+        avcc_idx = (ftyp_b + new_moov).find(b"avcC")
+        # Encrypt just enough to wipe ftyp..avcC while leaving stsc/stsz/stco intact, and place >4.5MB free before mdat
+        enc_cut = max(4096, avcc_idx + 32)
+        shifted_mp4 = ftyp_b + new_moov + free_b + bytes(raw_mp4[mdat_pos:])
+        nsm_fs = self.tmp / "big_faststart_720p.nsm"
+        nsm_fs.write_bytes(make_harr_nsm(shifted_mp4, "mp4", enc_len=enc_cut))
+        harr_fs = parse_harr_footer_file(nsm_fs)
+        out_fs = self.tmp / "out_fast.mp4"
+        m_fs, v_fs = recover_and_verify_file(str(nsm_fs), str(out_fs), harr_fs)
+        self.assertTrue(v_fs["ok"])
+        self.assertIn("faststart", m_fs)
+
+        # 2) CCTV Raw Annex-B stream past enc_len inside .mp4.nsm (.tmp extension)
+        raw_h264 = self.tmp / "cctv.h264"
+        subprocess.run(
+            [
+                "ffmpeg", "-y", "-v", "error",
+                "-f", "lavfi", "-i", "testsrc=size=320x240:rate=15",
+                "-t", "2.0", "-c:v", "libx264", "-g", "15", "-pix_fmt", "yuv420p", "-f", "h264",
+                str(raw_h264),
+            ],
+            check=True,
+        )
+        cctv_blob = (b"\xAB" * 12000) + raw_h264.read_bytes()
+        nsm_cctv = self.tmp / "26M00S.mp4.nsm"
+        nsm_cctv.write_bytes(make_harr_nsm(cctv_blob, "tmp", enc_len=4096))
+        harr_cctv = parse_harr_footer_file(nsm_cctv)
+        out_cctv = self.tmp / "26M00S.mp4"
+        m_c, v_c = recover_and_verify_file(str(nsm_cctv), str(out_cctv), harr_cctv)
+        self.assertIn("annexb", m_c)
+        self.assertTrue(v_c["ok"])
+
+    def test_zip64_winzip_aes_sparse_hole_and_unrecoverable(self):
+        import zlib as _z
+        from app.harr import UnrecoverableFormatError
+        from app.engines.archive_engine import _find_eocd_and_cd, _parse_cd_entries
+
+        # 1) ZIP64 EOCD + 0x0001 Extra Field unit check
+        z64_extra = struct.pack("<HHQQQ", 0x0001, 24, 5_000_000_000, 4_500_000_000, 4_300_000_000)
+        fname_b = b"huge.iso"
+        cd_rec_64 = (
+            struct.pack("<IHHHHHHIIIHHHHHII", 0x02014B50, 45, 45, 0x800, 0, 0, 0, 0, 0xFFFFFFFF, 0xFFFFFFFF, len(fname_b), len(z64_extra), 0, 0, 0, 0, 0xFFFFFFFF)
+            + fname_b
+            + z64_extra
+        )
+        eocd64 = struct.pack("<IQHHIIQQQQ", 0x06064B50, 44, 45, 45, 0, 0, 1, 1, len(cd_rec_64), 4_300_000_000 + 100)
+        loc64 = struct.pack("<IIQI", 0x07064B50, 0, 5_000_000_100, 1)
+        eocd32 = struct.pack("<IHHHHIIH", 0x06054B50, 0, 0, 0xFFFF, 0xFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0)
+        tail = eocd64 + loc64 + eocd32
+        t_cnt, c_sz, c_off = _find_eocd_and_cd(tail, 5_000_000_100 + len(tail), 262144)
+        self.assertEqual((t_cnt, c_sz, c_off), (1, len(cd_rec_64), 4_300_000_100))
+        parsed_64 = _parse_cd_entries(cd_rec_64)
+        self.assertEqual(parsed_64[0]["file_size"], 5_000_000_000)
+        self.assertEqual(parsed_64[0]["compress_size"], 4_500_000_000)
+
+        # 2) Build real multi-entry ZIP: [enc head entry] + [stored ok] + [WinZip AES method=99] + [sparse 00 hole]
+        buf = bytearray()
+        cd_all = bytearray()
+
+        def add_raw_member(name: bytes, comp_method: int, flags: int, extra: bytes, payload: bytes, crc: int, uncomp_sz: int, zero_lfh: bool = False):
+            loff = len(buf)
+            lfh = struct.pack("<IHHHHHIIIHH", 0x04034B50, 51, flags, comp_method, 0, 0, crc, len(payload), uncomp_sz, len(name), len(extra))
+            buf.extend((b"\x00" * (len(lfh) + len(name) + len(extra))) if zero_lfh else (lfh + name + extra))
+            buf.extend(payload)
+            cd_all.extend(
+                struct.pack("<IHHHHHHIIIHHHHHII", 0x02014B50, 51, 51, flags, comp_method, 0, 0, crc, len(payload), uncomp_sz, len(name), len(extra), 0, 0, 0, 0, loff)
+                + name + extra
+            )
+
+        add_raw_member(b"00_early_pad.bin", 0, 0, b"", b"P" * 5000, _z.crc32(b"P" * 5000), 5000)
+        plain_txt = b"Hello surviving song metadata!\n"
+        add_raw_member(b"01_readme.txt", 0, 0x800, b"", plain_txt, _z.crc32(plain_txt) & 0xFFFFFFFF, len(plain_txt))
+        aes_extra = struct.pack("<HHHHBB", 0x9901, 7, 2, 0x4541, 3, 0)  # AE-2 AES-256 Stored
+        aes_blob = bytes((i * 37 + 11) & 0xFF for i in range(128))
+        add_raw_member(b"02_track_aes.mp3", 99, 0x09 | 0x800, aes_extra, aes_blob, 0, 100)
+        add_raw_member(b"03_sparse_hole.mp3", 99, 0x09, aes_extra, b"\x00" * 128, 0, 100, zero_lfh=True)
+
+        cd_off = len(buf)
+        buf.extend(cd_all)
+        buf.extend(struct.pack("<IHHHHIIH", 0x06054B50, 0, 0, 4, 4, len(cd_all), cd_off, 0))
+
+        nsm_aes = self.tmp / "songs_aes.nsm"
+        nsm_aes.write_bytes(make_harr_nsm(bytes(buf), "zip", enc_len=4096))
+        h_aes = parse_harr_footer_file(nsm_aes)
+        out_aes = self.tmp / "songs_aes.zip"
+        m_aes, v_aes = recover_and_verify_file(str(nsm_aes), str(out_aes), h_aes)
+        self.assertIn("zip64_aes_raw", m_aes)
+        self.assertTrue(v_aes["ok"])
+        self.assertEqual(v_aes["kept"], 2)
+        with zipfile.ZipFile(out_aes, "r") as zver:
+            names = zver.namelist()
+            self.assertEqual(set(names), {"01_readme.txt", "02_track_aes.mp3"})
+            info_aes = zver.getinfo("02_track_aes.mp3")
+            self.assertEqual(info_aes.compress_type, 99)
+            self.assertFalse(info_aes.flag_bits & 0x08)
+
+        # 3) Unrecoverable ZIP whose single file sits at loff=0 < enc_len -> UnrecoverableFormatError
+        iso_cd_pad = bytearray(b"\x11" * 6000)
+        add_single_cd = bytearray(
+            struct.pack("<IHHHHHHIIIHHHHHII", 0x02014B50, 20, 20, 0, 0, 0, 0, 0, 4000, 4000, 8, 0, 0, 0, 0, 0, 0) + b"disk.iso"
+        )
+        cd2_off = len(iso_cd_pad)
+        iso_blob = bytes(iso_cd_pad) + bytes(add_single_cd) + struct.pack("<IHHHHIIH", 0x06054B50, 0, 0, 1, 1, len(add_single_cd), cd2_off, 0)
+        nsm_unrec_zip = self.tmp / "iso.nsm"
+        nsm_unrec_zip.write_bytes(make_harr_nsm(iso_blob, "zip", enc_len=4096))
+        with self.assertRaises(UnrecoverableFormatError):
+            recover_and_verify_file(str(nsm_unrec_zip), str(self.tmp / "iso.zip"), parse_harr_footer_file(nsm_unrec_zip))
+
+    def test_self_contained_exif_jpeg_pdf_objstm_and_cancel(self):
+        from PIL import Image
+        from pypdf import PdfReader
+        import zlib as _z
+        from app.harr import JobCancelledError, UnrecoverableFormatError
+
+        # 1) Isolated large-EXIF JPEG (>6KB before DQT/SOF/DHT/SOS), ZERO siblings & NO @eaDir
+        solo_dir = self.tmp / "solo_jpg"
+        solo_dir.mkdir(parents=True, exist_ok=True)
+        raw_jpg_p = self.tmp / "base.jpg"
+        Image.new("RGB", (160, 120), color=(40, 120, 220)).save(raw_jpg_p, format="JPEG", quality=90)
+        raw_jpg = raw_jpg_p.read_bytes()
+        app1_payload = b"Exif\x00\x00" + (b"X" * 6000)
+        app1_seg = b"\xff\xe1" + struct.pack(">H", len(app1_payload) + 2) + app1_payload
+        large_exif_jpg = raw_jpg[:2] + app1_seg + raw_jpg[2:]
+
+        nsm_solo = solo_dir / "cover.nsm"
+        nsm_solo.write_bytes(make_harr_nsm(large_exif_jpg, "jpg", enc_len=4096))
+        out_solo = self.tmp / "cover_out.jpg"
+        m_img, v_img = recover_and_verify_file(str(nsm_solo), str(out_solo), parse_harr_footer_file(nsm_solo))
+        self.assertEqual(m_img, "jpeg_self_contained_carve")
+        self.assertEqual((v_img["width"], v_img["height"]), (160, 120))
+
+        # 2) Cancel check raises JobCancelledError cleanly
+        with self.assertRaises(JobCancelledError):
+            recover_and_verify_file(str(nsm_solo), str(self.tmp / "cancel.jpg"), parse_harr_footer_file(nsm_solo), cancel_check=lambda: True)
+
+        # 3) PDF with /Type /Page hidden inside compressed /ObjStm stream past enc_len
+        inner_page = b"<< /Type /Page /MediaBox [0 0 200 200] >>"
+        hdr_map = b"10 0 "
+        dec_stm = hdr_map + inner_page
+        comp_stm = _z.compress(dec_stm)
+        objstm_obj = (
+            f"5 0 obj\n<< /Type /ObjStm /N 1 /First {len(hdr_map)} /Filter /FlateDecode /Length {len(comp_stm)} >>\nstream\n".encode()
+            + comp_stm
+            + b"\nendstream\nendobj\n"
+        )
+        pdf_payload = (b"%PDF-1.6\n" + (b"%" * 5000) + b"\n" + objstm_obj)
+        nsm_pdf = self.tmp / "objstm.nsm"
+        nsm_pdf.write_bytes(make_harr_nsm(pdf_payload, "pdf", enc_len=4096))
+        out_pdf = self.tmp / "objstm_out.pdf"
+        m_pdf, v_pdf = recover_and_verify_file(str(nsm_pdf), str(out_pdf), parse_harr_footer_file(nsm_pdf))
+        self.assertTrue(v_pdf["ok"])
+        self.assertGreaterEqual(v_pdf["pages"], 1)
+        self.assertEqual(len(PdfReader(str(out_pdf)).pages), 1)
+
+        # 4) PDF with 0 recoverable page objects past enc_len -> UnrecoverableFormatError
+        empty_pdf = b"%PDF-1.5\n" + (b"A" * 6000)
+        nsm_bad_pdf = self.tmp / "nopages.nsm"
+        nsm_bad_pdf.write_bytes(make_harr_nsm(empty_pdf, "pdf", enc_len=4096))
+        with self.assertRaises(UnrecoverableFormatError):
+            recover_and_verify_file(str(nsm_bad_pdf), str(self.tmp / "bad.pdf"), parse_harr_footer_file(nsm_bad_pdf))
+
 
 if __name__ == "__main__":
     unittest.main()

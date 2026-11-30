@@ -243,10 +243,13 @@ class TestServerAndAuth(unittest.TestCase):
         self.assertEqual(st.status_code, 200)
         self.assertEqual(st.json()["queued_items"], 1)
 
-        # Seed a completed job with 1 failed item and verify CSV export + retry-failed
-        self.db.create_job("job_csv_1", "nas", "/volume1/Download", "", "recover_only", "keep", total_items=2)
+        # Seed a completed job with 1 ok, 1 real failed, 1 missing failed, 1 unrecoverable
+        (self.vol1 / "Download" / "Comics" / "broken.nsm").write_bytes(make_harr_nsm(b"X" * 9000, "mp4", enc_len=4096))
+        self.db.create_job("job_csv_1", "nas", "/volume1/Download", "", "recover_only", "keep", total_items=4)
         self.db.add_job_item("job_csv_1", {"source_path": "/volume1/Download/Comics/ch1.nsm", "orig_name": "ch1.zip", "category": "archive", "status": "ok", "method": "zip_cd_carving"})
-        self.db.add_job_item("job_csv_1", {"source_path": "/volume1/Download/Comics/broken.nsm", "orig_name": "broken.mp4", "category": "video", "status": "failed", "error": "temp IO error"})
+        self.db.add_job_item("job_csv_1", {"source_path": "/volume1/Download/Comics/broken.nsm", "orig_name": "broken.mp4", "category": "video", "orig_size": 9000, "nsm_size": 9060, "enc_len": 4096, "status": "failed", "error": "temp IO error"})
+        self.db.add_job_item("job_csv_1", {"source_path": "/volume1/Download/Comics/already_gone.nsm", "orig_name": "gone.mp4", "category": "video", "status": "failed", "error": "temp error"})
+        self.db.add_job_item("job_csv_1", {"source_path": "/volume1/Download/Comics/tiny.nsm", "orig_name": "tiny.pdf", "category": "pdf", "status": "unrecoverable", "error": "Unrecoverable size"})
 
         csv_res = self.client.get("/api/jobs/job_csv_1/export.csv", headers=hdrs)
         self.assertEqual(csv_res.status_code, 200)
@@ -255,9 +258,15 @@ class TestServerAndAuth(unittest.TestCase):
         self.assertIn("ch1.zip", csv_res.text)
         self.assertIn("broken.mp4", csv_res.text)
 
+        # Verify status filtering on GET /api/jobs/{job_id}?status=...
+        det_fail = self.client.get("/api/jobs/job_csv_1?status=failed", headers=hdrs).json()["job"]
+        self.assertEqual(len(det_fail["items"]), 2)
+        self.assertTrue(all(it["status"] == "failed" for it in det_fail["items"]))
+
         retry_res = self.client.post("/api/jobs/job_csv_1/retry-failed", headers=hdrs)
         self.assertEqual(retry_res.status_code, 200)
         self.assertEqual(retry_res.json()["queued_items"], 1)
+        self.assertEqual(retry_res.json()["skipped_missing"], 1)
 
     def test_pwa_version_consistency_and_boot_reconcile(self):
         import json
@@ -283,6 +292,66 @@ class TestServerAndAuth(unittest.TestCase):
         self.assertEqual(rec["scans_reconciled"], 1)
         self.assertEqual(self.db.get_job("job_zombie")["status"], "failed")
         self.assertEqual(self.db.get_scan("scan_zombie")["status"], "failed")
+
+    def test_recover_start_skips_deleted_nas_and_gdrive_retry_nsm_size(self):
+        ok = self.client.post("/api/auth/login", json={"username": "mvkotinet", "password": os.environ.get("ADMIN_PIN", "danmin2026")})
+        hdrs = {"Authorization": f"Bearer {ok.json()['token']}"}
+
+        # Scan folder with 2 valid zips, then delete 1 before starting recovery
+        z_buf = make_harr_nsm(b"PK\x03\x04" + (b"A" * 6000), "zip", enc_len=4096)
+        (self.vol1 / "Download" / "Comics" / "ch2.nsm").write_bytes(z_buf)
+        sc = self.client.post("/api/nas/scan", json={"target_path": "/volume1/Download/Comics"}, headers=hdrs).json()["scan"]
+        (self.vol1 / "Download" / "Comics" / "ch2.nsm").unlink()
+
+        st = self.client.post(
+            "/api/recover/start",
+            json={"source_type": "nas", "scan_id": sc["id"], "mode": "recover_only", "cleanup_mode": "keep", "only_recoverable": True},
+            headers=hdrs,
+        )
+        self.assertEqual(st.status_code, 200)
+        self.assertEqual(st.json()["queued_items"], 1)
+        self.assertEqual(st.json()["skipped_already_done"], 1)
+
+        # Missing NAS item preserves fallback extension from harr metadata instead of misparsing release tags
+        ghost = {
+            "source_type": "nas",
+            "path": "/volume1/Download/Movie.2022.x265-RARBG.nsm",
+            "harr": {"orig_ext": ".mkv", "category": "video", "orig_size": 500000, "enc_len": 262144},
+        }
+        rec = self.worker._process_single_nas_item("job_ghost", ghost, "recover_only", "keep")
+        self.assertEqual(rec["status"], "failed")
+        self.assertEqual(rec["orig_name"], "Movie.2022.x265-RARBG.mkv")
+        self.assertEqual(rec["category"], "video")
+
+        # GDrive retry uses exact stored nsm_size (not orig_size + 128)
+        self.db.create_job("job_gd_1", "gdrive", "/", "drv1", "recover_only", "keep", total_items=1)
+        self.db.add_job_item("job_gd_1", {
+            "source_path": "/Movies/clip.mp4.nsm",
+            "file_id": "fid_123",
+            "parent_id": "pid_1",
+            "orig_name": "clip.mp4",
+            "category": "video",
+            "orig_size": 1000000,
+            "nsm_size": 1000077,
+            "enc_len": 4096,
+            "status": "failed",
+            "error": "network timeout",
+        })
+        from unittest.mock import patch
+        with patch.object(self.worker, "enqueue_recovery_job", return_value="job_gd_retry") as mock_enq:
+            r = self.client.post("/api/jobs/job_gd_1/retry-failed", headers=hdrs)
+            self.assertEqual(r.status_code, 200)
+            passed_items = mock_enq.call_args[0][2]
+            self.assertEqual(len(passed_items), 1)
+            self.assertEqual(passed_items[0]["size"], 1000077)
+
+        # ConfigParser with % in secret + thread-local session check
+        conf_p = self.tmp / "rclone_pct.conf"
+        conf_p.write_text('[gdrive_personal]\ntype = drive\nclient_id = cid\nclient_secret = sec%25with%percent\ntoken = {"access_token":"tok123"}\n', encoding="utf-8")
+        from app.gdrive_client import GoogleDriveClient
+        gd = GoogleDriveClient(self.db, conf_path=conf_p)
+        self.assertEqual(gd._get_access_token(force_refresh=False), "tok123")
+        self.assertIsNotNone(gd._get_session())
 
 
 if __name__ == "__main__":

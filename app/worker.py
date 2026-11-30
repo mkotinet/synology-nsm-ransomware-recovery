@@ -31,7 +31,14 @@ from app.db import Database
 from app.engines import recover_and_verify_file
 from app.engines.image_engine import find_synology_eadir_thumb
 from app.gdrive_client import GoogleDriveClient
-from app.harr import HarrInfo, parse_harr_footer_file, resolve_recovered_name
+from app.harr import (
+    HarrInfo,
+    JobCancelledError,
+    UnrecoverableFormatError,
+    classify_extension,
+    parse_harr_footer_file,
+    resolve_recovered_name,
+)
 
 
 class RecoveryWorker:
@@ -285,7 +292,14 @@ class RecoveryWorker:
         })
         return scan_id
 
-    def enqueue_gdrive_scan(self, drive_id: str = "", folder_id: str = "", folder_name: str = "/", peek_harr: bool = True) -> str:
+    def enqueue_gdrive_scan(
+        self,
+        drive_id: str = "",
+        folder_id: str = "",
+        folder_name: str = "/",
+        peek_harr: bool = True,
+        max_items: int = 500,
+    ) -> str:
         scan_id = f"scan_gd_{uuid.uuid4().hex[:10]}"
         label = folder_name or ("개인 드라이브 (plex001)" if not drive_id else f"공유드라이브 ({drive_id})")
         self.db.create_scan(scan_id, "gdrive", label, drive_id=drive_id)
@@ -295,6 +309,7 @@ class RecoveryWorker:
             "drive_id": drive_id,
             "folder_id": folder_id,
             "peek_harr": peek_harr,
+            "max_items": max_items,
         })
         return scan_id
 
@@ -413,13 +428,14 @@ class RecoveryWorker:
         drive_id = task.get("drive_id", "")
         folder_id = task.get("folder_id", "")
         peek_harr = bool(task.get("peek_harr", True))
-        self.log(f"[GDrive Scan] 시작: driveId={drive_id or 'personal'} folderId={folder_id or 'root'}")
+        max_items = int(task.get("max_items", 500) or 500)
+        self.log(f"[GDrive Scan] 시작: driveId={drive_id or 'personal'} folderId={folder_id or 'root'} max={max_items}")
         try:
             items = self.gdrive.scan_nsm_files(
                 drive_id=drive_id,
                 folder_id=folder_id,
                 peek_harr=peek_harr,
-                max_items=500,
+                max_items=max_items,
                 progress_cb=lambda m: self.log(f"[GDrive Scan] {m}"),
             )
             cat_counts: Counter = Counter()
@@ -523,10 +539,19 @@ class RecoveryWorker:
             self.log(
                 f"[Job Complete] {job_id}: 성공={ok_cnt}, 원본복귀={promo_cnt}, 불가={unrec_cnt}, 실패={fail_cnt} ({rec_bytes/(1024**2):.1f} MB)"
             )
+        except JobCancelledError:
+            self.db.update_job(
+                job_id,
+                status="cancelled",
+                finished_kst=get_kst_now_str(),
+                current_stage="cancelled",
+            )
+            self.log(f"[Job Cancelled] {job_id} (즉시 중단)")
         except Exception as e:
             self.db.update_job(job_id, status="failed", error=str(e)[:400], finished_kst=get_kst_now_str())
             self.log(f"[Job Failed] {job_id}: {e}")
         finally:
+            self._cancel_jobs.discard(job_id)
             self._active_job_id = None
 
     def _get_quarantine_dest(self, src_path: Path, staging_root: Path) -> Path:
@@ -556,13 +581,29 @@ class RecoveryWorker:
     ) -> dict:
         nsm_disp = item.get("path", "")
         src_path = resolve_nas_path(nsm_disp)
-        harr = parse_harr_footer_file(src_path) if src_path.is_file() else HarrInfo(False, 0)
+        harr_dict = item.get("harr") or {}
+        if src_path.is_file():
+            harr = parse_harr_footer_file(src_path)
+            nsm_size = src_path.stat().st_size
+        else:
+            ext_fb = str(harr_dict.get("orig_ext") or "")
+            cat_fb = str(harr_dict.get("category") or (classify_extension(ext_fb) if ext_fb else "other"))
+            harr = HarrInfo(
+                False,
+                int(item.get("size") or harr_dict.get("orig_size") or 0),
+                orig_ext=ext_fb,
+                enc_len=int(harr_dict.get("enc_len") or 0),
+                category=cat_fb,
+            )
+            nsm_size = int(item.get("size") or 0)
+
         orig_name, _ = resolve_recovered_name(src_path.name, harr.orig_ext)
         base_rec = {
             "source_path": nsm_disp,
             "orig_name": orig_name,
             "category": harr.category,
             "orig_size": harr.orig_size,
+            "nsm_size": nsm_size,
             "enc_len": harr.enc_len,
             "status": "failed",
             "promoted": False,
@@ -585,7 +626,10 @@ class RecoveryWorker:
 
         try:
             src_mtime = src_path.stat().st_mtime
-            method, verify = recover_and_verify_file(str(src_path), str(staged_out), harr)
+            cancel_fn = lambda: job_id in self._cancel_jobs
+            method, verify = recover_and_verify_file(
+                str(src_path), str(staged_out), harr, cancel_check=cancel_fn
+            )
             out_sz = staged_out.stat().st_size
             if out_sz <= 0:
                 raise RuntimeError("복구 출력 파일 크기가 0바이트입니다.")
@@ -640,8 +684,14 @@ class RecoveryWorker:
 
             self.log(f"[NAS OK] {orig_name} | {method} | {base_rec['verify_detail']} | promoted={base_rec['promoted']} cleaned={base_rec['cleaned']}")
             return base_rec
+        except JobCancelledError:
+            raise
+        except UnrecoverableFormatError as ufe:
+            base_rec["status"] = "unrecoverable"
+            base_rec["error"] = str(ufe)
+            self.log(f"[NAS Unrecoverable] {src_path.name}: {ufe}")
+            return base_rec
         except ValueError as ve:
-            # Mathematical unrecoverability (too small, unsupported ext, no HARR)
             if "Unrecoverable" in str(ve) or "평문" in str(ve) or "HARR" in str(ve) or "No intact sibling" in str(ve):
                 base_rec["status"] = "unrecoverable"
             else:
@@ -696,6 +746,7 @@ class RecoveryWorker:
             "orig_name": orig_name,
             "category": harr.category,
             "orig_size": harr.orig_size,
+            "nsm_size": file_size,
             "enc_len": harr.enc_len,
             "status": "failed",
             "promoted": False,
@@ -733,8 +784,18 @@ class RecoveryWorker:
             return _cb
 
         try:
+            cancel_fn = lambda: job_id in self._cancel_jobs
             self.db.update_job(job_id, current_file=orig_name, current_stage="gdrive_downloading")
-            self.gdrive.download_file(file_id, local_nsm, expected_size=file_size, progress_cb=_make_transfer_cb("다운로드 중"))
+            try:
+                self.gdrive.download_file(
+                    file_id, local_nsm, expected_size=file_size,
+                    progress_cb=_make_transfer_cb("다운로드 중"), cancel_check=cancel_fn,
+                )
+            except TypeError:
+                self.gdrive.download_file(
+                    file_id, local_nsm, expected_size=file_size,
+                    progress_cb=_make_transfer_cb("다운로드 중"),
+                )
 
             sibling_head = None
             if harr.category in ("video", "image"):
@@ -748,7 +809,9 @@ class RecoveryWorker:
                         sibling_cache[cache_key] = sibling_head
 
             self.db.update_job(job_id, current_file=orig_name, current_stage="recovering_and_verifying")
-            method, verify = recover_and_verify_file(str(local_nsm), str(local_out), harr, sibling_head_bytes=sibling_head)
+            method, verify = recover_and_verify_file(
+                str(local_nsm), str(local_out), harr, sibling_head_bytes=sibling_head, cancel_check=cancel_fn
+            )
             out_sz = local_out.stat().st_size
 
             base_rec.update({
@@ -762,7 +825,8 @@ class RecoveryWorker:
                 self.db.update_job(job_id, current_file=orig_name, current_stage="gdrive_uploading_verifying")
                 try:
                     uploaded = self.gdrive.upload_recovered_file(
-                        local_out, orig_name, parent_id, drive_id=drive_id, progress_cb=_make_transfer_cb("업로드 중")
+                        local_out, orig_name, parent_id, drive_id=drive_id,
+                        progress_cb=_make_transfer_cb("업로드 중"), cancel_check=cancel_fn,
                     )
                 except TypeError:
                     uploaded = self.gdrive.upload_recovered_file(local_out, orig_name, parent_id)
@@ -775,6 +839,13 @@ class RecoveryWorker:
                     base_rec["cleaned"] = True
 
             self.log(f"[GDrive OK] {orig_name} | {method} | {base_rec['verify_detail']}")
+            return base_rec
+        except JobCancelledError:
+            raise
+        except UnrecoverableFormatError as ufe:
+            base_rec["status"] = "unrecoverable"
+            base_rec["error"] = str(ufe)
+            self.log(f"[GDrive Unrecoverable] {nsm_name}: {ufe}")
             return base_rec
         except ValueError as ve:
             base_rec["status"] = "unrecoverable" if "Unrecoverable" in str(ve) or "평문" in str(ve) else "failed"

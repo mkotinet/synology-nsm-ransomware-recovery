@@ -8,6 +8,10 @@ import shutil
 import struct
 import subprocess
 from pathlib import Path
+from typing import Callable
+
+from ..harr import JobCancelledError, UnrecoverableFormatError
+from .video_engine import _check_cancel, _run_ffmpeg
 
 
 _MPEG1_L3_BR = [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0]
@@ -133,7 +137,14 @@ def _recover_wav(src_path: str, out_path: str, orig_size: int, enc_len: int) -> 
     return f"wav_riff_rebuild(pcm_start={pcm_start})"
 
 
-def _recover_audio_ffmpeg_salvage(src_path: str, out_path: str, orig_size: int, enc_len: int, orig_ext: str) -> str:
+def _recover_audio_ffmpeg_salvage(
+    src_path: str,
+    out_path: str,
+    orig_size: int,
+    enc_len: int,
+    orig_ext: str,
+    cancel_check: Callable[[], bool] | None = None,
+) -> str:
     """Fallback FFmpeg container/stream salvage past encrypted prefix for FLAC/M4A/OGG/AAC/WMA."""
     raw_tail = out_path + f".raw{orig_ext}"
     try:
@@ -149,8 +160,10 @@ def _recover_audio_ffmpeg_salvage(src_path: str, out_path: str, orig_size: int, 
             with open(raw_tail, "wb") as dst:
                 src.seek(start_off)
                 rem = orig_size - start_off
+                buf_sz = 4 * 1024 * 1024
                 while rem > 0:
-                    c = src.read(min(4 * 1024 * 1024, rem))
+                    _check_cancel(cancel_check)
+                    c = src.read(min(buf_sz, rem))
                     if not c:
                         break
                     dst.write(c)
@@ -158,16 +171,17 @@ def _recover_audio_ffmpeg_salvage(src_path: str, out_path: str, orig_size: int, 
 
         fmt_map = {".mp3": "mp3", ".m4a": "ipod", ".aac": "adts", ".flac": "flac", ".ogg": "ogg", ".wav": "wav"}
         fmt = fmt_map.get(orig_ext, orig_ext.lstrip("."))
-        r = subprocess.run(
+        r = _run_ffmpeg(
             ["ffmpeg", "-y", "-v", "error", "-err_detect", "ignore_err", "-i", raw_tail, "-c", "copy", "-f", fmt, out_path],
-            capture_output=True, text=True, timeout=300,
+            timeout=300,
+            cancel_check=cancel_check,
         )
         if r.returncode == 0 and os.path.exists(out_path) and os.path.getsize(out_path) > 1024:
             return f"audio_ffmpeg_remux({fmt})"
-        # Second attempt: transcode cleanly to preserve playable audio if container framing was encrypted
-        r2 = subprocess.run(
+        r2 = _run_ffmpeg(
             ["ffmpeg", "-y", "-v", "error", "-err_detect", "ignore_err", "-i", raw_tail, "-f", fmt, out_path],
-            capture_output=True, text=True, timeout=300,
+            timeout=300,
+            cancel_check=cancel_check,
         )
         if r2.returncode == 0 and os.path.exists(out_path) and os.path.getsize(out_path) > 1024:
             return f"audio_ffmpeg_salvage({fmt})"
@@ -177,16 +191,18 @@ def _recover_audio_ffmpeg_salvage(src_path: str, out_path: str, orig_size: int, 
             os.remove(raw_tail)
 
 
-def verify_audio_file(fpath: str) -> dict:
+def verify_audio_file(fpath: str, cancel_check: Callable[[], bool] | None = None) -> dict:
     """Verify recovered audio with ffprobe and full decode pass via ffmpeg."""
-    pr = subprocess.run(
+    _check_cancel(cancel_check)
+    pr = _run_ffmpeg(
         [
             "ffprobe", "-v", "error",
             "-show_entries", "stream=index,codec_type,codec_name,channels,sample_rate",
             "-show_entries", "format=duration,size",
             "-of", "json", fpath,
         ],
-        capture_output=True, text=True, timeout=60,
+        timeout=60,
+        cancel_check=cancel_check,
     )
     if pr.returncode != 0:
         return {"ok": False, "detail": f"ffprobe failed: {pr.stderr.strip()[:200]}"}
@@ -196,9 +212,10 @@ def verify_audio_file(fpath: str) -> dict:
     if dur <= 0 or not any(s.get("codec_type") == "audio" for s in streams):
         return {"ok": False, "detail": f"Invalid audio stream or duration={dur}"}
 
-    dr = subprocess.run(
+    dr = _run_ffmpeg(
         ["ffmpeg", "-v", "error", "-i", fpath, "-f", "null", "-"],
-        capture_output=True, text=True, timeout=180,
+        timeout=180,
+        cancel_check=cancel_check,
     )
     ok = dr.returncode == 0
     ast = next((s for s in streams if s.get("codec_type") == "audio"), {})
@@ -206,24 +223,35 @@ def verify_audio_file(fpath: str) -> dict:
     return {"ok": ok, "duration": round(dur, 2), "streams": streams, "detail": detail}
 
 
-def recover_and_verify_audio(src_nsm_path: str, out_path: str, orig_size: int, enc_len: int, orig_ext: str) -> tuple[str, dict]:
+def recover_and_verify_audio(
+    src_nsm_path: str,
+    out_path: str,
+    orig_size: int,
+    enc_len: int,
+    orig_ext: str,
+    cancel_check: Callable[[], bool] | None = None,
+) -> tuple[str, dict]:
     """Recover audio container and verify playability."""
+    _check_cancel(cancel_check)
+    if orig_size <= enc_len + 128:
+        raise UnrecoverableFormatError(f"암호화 길이({enc_len}B) 이후 유효 오디오 데이터가 없습니다.")
     ext = orig_ext.lower()
     if ext == ".mp3":
         method = _recover_mp3(src_nsm_path, out_path, orig_size, enc_len)
     elif ext == ".wav":
         method = _recover_wav(src_nsm_path, out_path, orig_size, enc_len)
     elif ext == ".m4a":
-        # Check tail-moov M4A first
         try:
             from app.engines.video_engine import _recover_tail_moov
-            method = _recover_tail_moov(src_nsm_path, out_path, orig_size, enc_len)
+            method = _recover_tail_moov(src_nsm_path, out_path, orig_size, enc_len, cancel_check=cancel_check)
+        except JobCancelledError:
+            raise
         except Exception:
-            method = _recover_audio_ffmpeg_salvage(src_nsm_path, out_path, orig_size, enc_len, ext)
+            method = _recover_audio_ffmpeg_salvage(src_nsm_path, out_path, orig_size, enc_len, ext, cancel_check=cancel_check)
     else:
-        method = _recover_audio_ffmpeg_salvage(src_nsm_path, out_path, orig_size, enc_len, ext)
+        method = _recover_audio_ffmpeg_salvage(src_nsm_path, out_path, orig_size, enc_len, ext, cancel_check=cancel_check)
 
-    verify = verify_audio_file(out_path)
+    verify = verify_audio_file(out_path, cancel_check=cancel_check)
     if not verify.get("ok"):
         raise RuntimeError(f"Audio verification failed ({method}): {verify.get('detail')}")
     return method, verify

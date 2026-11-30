@@ -16,7 +16,7 @@ import requests
 
 from app.config import RCLONE_BIN, RCLONE_CONF, get_kst_now_str
 from app.db import Database
-from app.harr import HarrInfo, parse_harr_footer_bytes
+from app.harr import HarrInfo, JobCancelledError, parse_harr_footer_bytes
 
 
 class RateLimitCooldownError(RuntimeError):
@@ -33,14 +33,22 @@ class GoogleDriveClient:
         self.db = db
         self.conf_path = conf_path or RCLONE_CONF
         self._lock = threading.Lock()
+        self._rate_lock = threading.Lock()
         self._last_refresh_ts = 0.0
         self._last_req_ts = 0.0
         self._cooldown_until_ts = 0.0
         self._cooldown_reason = ""
         self._cfg_cache_mtime: int = -1
         self._cfg_cache_val: dict | None = None
-        self._session = requests.Session()
-        self._session.headers.update({"User-Agent": "rclone/v1.73.2"})
+        self._session_local = threading.local()
+
+    def _get_session(self) -> requests.Session:
+        sess = getattr(self._session_local, "session", None)
+        if sess is None:
+            sess = requests.Session()
+            sess.headers.update({"User-Agent": "rclone/v1.73.2"})
+            self._session_local.session = sess
+        return sess
 
     def get_config_status(self) -> dict:
         """Inspect rclone.conf safely with mtime caching, without returning any secret tokens."""
@@ -144,7 +152,8 @@ class GoogleDriveClient:
                 raise RuntimeError(f"rclone.conf 없음: {self.conf_path}")
 
             now = time.time()
-            cp = configparser.ConfigParser()
+            cp = configparser.ConfigParser(interpolation=None)
+            cp.optionxform = str
             cp.read(str(self.conf_path), encoding="utf-8")
             sec_name = next((s for s in ("gdrive_personal", "gdrive_shared") if s in cp), None)
             if not sec_name:
@@ -178,16 +187,19 @@ class GoogleDriveClient:
         settings = self.db.get_settings()
         tps = max(0.3, float(settings.get("gdrive_tps_limit", 1.2) or 1.2))
         min_gap = 1.0 / tps
-        now = time.time()
-        if self._cooldown_until_ts > now:
-            wait_s = int(self._cooldown_until_ts - now)
-            raise RateLimitCooldownError(
-                f"Google Drive API 쿼터 보호 대기 중 ({wait_s}초 남음: {self._cooldown_reason})"
-            )
-        elapsed = now - self._last_req_ts
-        if elapsed < min_gap:
-            time.sleep(min_gap - elapsed)
-        self._last_req_ts = time.time()
+        wait_for = 0.0
+        with self._rate_lock:
+            now = time.time()
+            if self._cooldown_until_ts > now:
+                wait_s = int(self._cooldown_until_ts - now)
+                raise RateLimitCooldownError(
+                    f"Google Drive API 쿼터 보호 대기 중 ({wait_s}초 남음: {self._cooldown_reason})"
+                )
+            target_ts = max(now, self._last_req_ts + min_gap)
+            wait_for = target_ts - now
+            self._last_req_ts = target_ts
+        if wait_for > 0:
+            time.sleep(wait_for)
 
     def _request(
         self,
@@ -218,7 +230,7 @@ class GoogleDriveClient:
             if headers:
                 hdrs.update(headers)
 
-            resp = self._session.request(
+            resp = self._get_session().request(
                 method,
                 url,
                 params=params,
@@ -563,10 +575,34 @@ class GoogleDriveClient:
                 return resp.content
         return None
 
+    def get_file_size(self, file_id: str) -> int:
+        """Fetch live byte size of a Google Drive file by file_id."""
+        if not file_id:
+            return 0
+        try:
+            res = self._request(
+                "GET",
+                f"{self.DRIVE_API}/files/{file_id}",
+                params={"supportsAllDrives": "true", "fields": "id,size,trashed"},
+                auto_wait_cooldown=True,
+            ).json()
+            if res.get("trashed"):
+                return 0
+            return int(res.get("size", 0) or 0)
+        except Exception:
+            return 0
+
     def download_file(
-        self, file_id: str, dest_path: Path, expected_size: int = 0, progress_cb: Callable[[int, int], None] | None = None
+        self,
+        file_id: str,
+        dest_path: Path,
+        expected_size: int = 0,
+        progress_cb: Callable[[int, int], None] | None = None,
+        cancel_check: Callable[[], bool] | None = None,
     ) -> None:
-        """Stream-download file from Google Drive with resume support."""
+        """Stream-download file from Google Drive with resume & immediate cancel support."""
+        if cancel_check and cancel_check():
+            raise JobCancelledError("사용자에 의해 작업이 취소되었습니다.")
         dest_path.parent.mkdir(parents=True, exist_ok=True)
         existing = dest_path.stat().st_size if dest_path.is_file() else 0
         if expected_size > 0 and existing == expected_size:
@@ -592,6 +628,8 @@ class GoogleDriveClient:
         downloaded = existing
         with open(dest_path, mode) as out:
             for chunk in resp.iter_content(chunk_size=1024 * 1024):
+                if cancel_check and cancel_check():
+                    raise JobCancelledError("사용자에 의해 작업이 취소되었습니다.")
                 if chunk:
                     out.write(chunk)
                     downloaded += len(chunk)
@@ -629,12 +667,17 @@ class GoogleDriveClient:
         *,
         drive_id: str = "",
         progress_cb: Callable[[int, int], None] | None = None,
+        cancel_check: Callable[[], bool] | None = None,
     ) -> dict:
         """Resumable upload of clean recovered file into Google Drive folder with duplicate prevention & MD5 verify."""
+        if cancel_check and cancel_check():
+            raise JobCancelledError("사용자에 의해 작업이 취소되었습니다.")
         file_size = local_path.stat().st_size
         md5_h = hashlib.md5()
         with open(local_path, "rb") as f:
             while True:
+                if cancel_check and cancel_check():
+                    raise JobCancelledError("사용자에 의해 작업이 취소되었습니다.")
                 b = f.read(4 * 1024 * 1024)
                 if not b:
                     break
@@ -689,13 +732,15 @@ class GoogleDriveClient:
         final_json = None
         with open(local_path, "rb") as f:
             while uploaded < file_size:
+                if cancel_check and cancel_check():
+                    raise JobCancelledError("사용자에 의해 작업이 취소되었습니다.")
                 chunk = f.read(chunk_size)
                 end_pos = uploaded + len(chunk) - 1
                 hdrs = {
                     "Content-Length": str(len(chunk)),
                     "Content-Range": f"bytes {uploaded}-{end_pos}/{file_size}",
                 }
-                r = self._session.put(upload_url, data=chunk, headers=hdrs, timeout=300)
+                r = self._get_session().put(upload_url, data=chunk, headers=hdrs, timeout=300)
                 if r.status_code in (200, 201):
                     final_json = r.json()
                     uploaded += len(chunk)

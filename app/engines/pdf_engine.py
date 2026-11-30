@@ -4,30 +4,78 @@ from __future__ import annotations
 
 import os
 import re
+from typing import Callable
+import zlib
+
+from ..harr import JobCancelledError, UnrecoverableFormatError
 
 
-def recover_and_verify_pdf(src_nsm_path: str, out_path: str, orig_size: int, enc_len: int) -> tuple[str, dict]:
-    """Carve surviving indirect PDF objects past enc_len, rebuild xref/trailer, and normalize via pypdf."""
+def _extract_objstm_inner_objects(obj_bytes: bytes) -> dict[int, bytes]:
+    """PDF 1.5+ /Type /ObjStm 스트림을 압축 해제하여 은닉된 /Page 및 /Catalog 객체를 복원한다."""
+    extracted: dict[int, bytes] = {}
+    m_n = re.search(rb"/N\s+(\d+)", obj_bytes)
+    m_first = re.search(rb"/First\s+(\d+)", obj_bytes)
+    if not m_n or not m_first:
+        return extracted
+    n_objs = int(m_n.group(1))
+    first_off = int(m_first.group(1))
+
+    st_m = re.search(rb"\bstream\r?\n(.*?)\r?\n?endstream\b", obj_bytes, re.DOTALL)
+    if not st_m:
+        return extracted
+    raw_stream = st_m.group(1)
+    try:
+        dec = zlib.decompress(raw_stream)
+    except Exception:
+        return extracted
+
+    hdr_tokens = dec[:first_off].decode("latin-1", errors="ignore").split()
+    pairs: list[tuple[int, int]] = []
+    for k in range(0, min(len(hdr_tokens) - 1, n_objs * 2), 2):
+        try:
+            pairs.append((int(hdr_tokens[k]), int(hdr_tokens[k + 1])))
+        except ValueError:
+            continue
+    body_buf = dec[first_off:]
+    for idx, (oid, off) in enumerate(pairs):
+        end_off = pairs[idx + 1][1] if idx + 1 < len(pairs) else len(body_buf)
+        if 0 <= off < end_off <= len(body_buf):
+            inner_body = body_buf[off:end_off].strip()
+            extracted[oid] = f"{oid} 0 obj\n".encode() + inner_body + b"\nendobj"
+    return extracted
+
+
+def recover_and_verify_pdf(
+    src_nsm_path: str,
+    out_path: str,
+    orig_size: int,
+    enc_len: int,
+    cancel_check: Callable[[], bool] | None = None,
+) -> tuple[str, dict]:
+    """Carve surviving indirect PDF objects (including /ObjStm) past enc_len, rebuild xref/trailer, and normalize via pypdf."""
     from pypdf import PdfReader, PdfWriter
 
+    if cancel_check and cancel_check():
+        raise JobCancelledError("사용자에 의해 작업이 취소되었습니다.")
+
     if orig_size <= enc_len:
-        raise ValueError(f"Unrecoverable small PDF: orig_size={orig_size} <= enc_len={enc_len}")
+        raise UnrecoverableFormatError(f"Unrecoverable small PDF: orig_size={orig_size} <= enc_len={enc_len}")
 
     with open(src_nsm_path, "rb") as src:
         src.seek(enc_len)
         tail_data = src.read(orig_size - enc_len)
 
-    # Extract all surviving `N G obj ... endobj` objects
+    # Extract all surviving `N G obj ... endobj` objects + decompress /ObjStm containers
     obj_pat = re.compile(rb"(\d+)\s+(\d+)\s+obj\b(.*?)\bendobj", re.DOTALL)
     objects: dict[int, bytes] = {}
     has_catalog = False
+    catalog_id = 0
     pages_obj_id = None
     page_ids: list[int] = []
 
-    for m in obj_pat.finditer(tail_data):
-        obj_num = int(m.group(1))
-        body = m.group(3)
-        objects[obj_num] = m.group(0)
+    def classify_obj(obj_num: int, full_obj: bytes, body: bytes) -> None:
+        nonlocal has_catalog, catalog_id, pages_obj_id
+        objects[obj_num] = full_obj
         if b"/Type /Catalog" in body or b"/Type/Catalog" in body:
             has_catalog = True
             catalog_id = obj_num
@@ -35,14 +83,27 @@ def recover_and_verify_pdf(src_nsm_path: str, out_path: str, orig_size: int, enc
             pages_obj_id = obj_num
         elif b"/Type /Page" in body or b"/Type/Page" in body:
             if b"/Type /Pages" not in body and b"/Type/Pages" not in body:
-                page_ids.append(obj_num)
+                if obj_num not in page_ids:
+                    page_ids.append(obj_num)
+
+    for m in obj_pat.finditer(tail_data):
+        if cancel_check and cancel_check():
+            raise JobCancelledError("사용자에 의해 작업이 취소되었습니다.")
+        obj_num = int(m.group(1))
+        full_obj = m.group(0)
+        body = m.group(3)
+        if b"/Type /ObjStm" in body or b"/Type/ObjStm" in body:
+            for inner_id, inner_obj in _extract_objstm_inner_objects(full_obj).items():
+                classify_obj(inner_id, inner_obj, inner_obj)
+        else:
+            classify_obj(obj_num, full_obj, body)
 
     if not objects:
-        raise ValueError("Zero intact PDF indirect objects found past encrypted header")
+        raise UnrecoverableFormatError("Zero intact PDF indirect objects found past encrypted header")
 
     if not has_catalog or pages_obj_id is None:
         if not page_ids:
-            raise ValueError("No recoverable PDF page objects found past encrypted header")
+            raise UnrecoverableFormatError("No recoverable PDF page objects found past encrypted header")
         # Synthesize Pages and Catalog objects cleanly using high non-colliding IDs
         max_id = max(objects.keys())
         synth_pages_id = max_id + 1

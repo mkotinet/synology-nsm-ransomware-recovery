@@ -4,45 +4,140 @@ from __future__ import annotations
 
 import io
 import os
+import shutil
 import struct
+import subprocess
+from typing import Callable
 import xml.etree.ElementTree as ET
 import zipfile
+import zlib
+
+from ..harr import JobCancelledError, UnrecoverableFormatError
+
+
+def _check_cancel(cancel_check: Callable[[], bool] | None) -> None:
+    if cancel_check and cancel_check():
+        raise JobCancelledError("사용자에 의해 작업이 취소되었습니다.")
 
 
 def _find_eocd_and_cd(buf_tail: bytes, total_orig_size: int, enc_len: int):
-    """Locate End of Central Directory (PK\x05\x06) near EOF and parse CD entries."""
+    """Locate EOCD (PK\\x05\\x06) and ZIP64 EOCD (PK\\x06\\x06) near EOF and return (total, cd_size, cd_offset)."""
     eocd_sig = b"PK\x05\x06"
-    idx = buf_tail.rfind(eocd_sig)
-    if idx == -1 or idx + 22 > len(buf_tail):
+    idx = len(buf_tail)
+    matched_idx = -1
+    while idx > 0:
+        cand = buf_tail.rfind(eocd_sig, 0, idx)
+        if cand == -1:
+            break
+        if cand + 22 <= len(buf_tail):
+            clen = struct.unpack("<H", buf_tail[cand + 20:cand + 22])[0]
+            if cand + 22 + clen <= len(buf_tail):
+                matched_idx = cand
+                break
+        idx = cand
+
+    if matched_idx == -1:
         raise ValueError("ZIP End of Central Directory (PK\\x05\\x06) not found")
 
     _, _, _, _, total_entries, cd_size, cd_offset, _ = struct.unpack(
-        "<IHHHHIIH", buf_tail[idx:idx + 22]
+        "<IHHHHIIH", buf_tail[matched_idx:matched_idx + 22]
     )
-    if cd_offset < enc_len and cd_offset + cd_size <= total_orig_size:
-        # Might still work if cd_offset + cd_size is past enc_len, check overlap
-        pass
+
+    # Check ZIP64 EOCD Locator (PK\x06\x07) or ZIP64 EOCD Record (PK\x06\x06) when 32-bit fields overflow
+    if 0xFFFF in (total_entries,) or 0xFFFFFFFF in (cd_size, cd_offset):
+        z64_off = -1
+        # Standard ZIP64 Locator sits immediately before EOCD (20 bytes)
+        if matched_idx >= 20 and buf_tail[matched_idx - 20:matched_idx - 16] == b"PK\x06\x07":
+            _, _, rel_eocd64, _ = struct.unpack("<IIQI", buf_tail[matched_idx - 20:matched_idx])
+            tail_base = total_orig_size - len(buf_tail)
+            if tail_base <= rel_eocd64 <= total_orig_size - 56:
+                z64_off = rel_eocd64 - tail_base
+        if z64_off == -1:
+            z64_off = buf_tail.rfind(b"PK\x06\x06", 0, matched_idx)
+        if z64_off != -1 and z64_off + 56 <= matched_idx:
+            z64 = struct.unpack("<IQHHIIQQQQ", buf_tail[z64_off:z64_off + 56])
+            if z64[0] == 0x06064B50:
+                total_entries = z64[7]
+                cd_size = z64[8]
+                cd_offset = z64[9]
+
     return total_entries, cd_size, cd_offset
 
 
+def _parse_zip64_extra(extra: bytes, uncomp_sz: int, comp_sz: int, local_off: int) -> tuple[int, int, int]:
+    """Decode ZIP64 Extended Information Extra Field (Tag 0x0001) per PKWARE APPNOTE."""
+    p = 0
+    while p + 4 <= len(extra):
+        tag, sz = struct.unpack("<HH", extra[p:p + 4])
+        p += 4
+        if p + sz > len(extra):
+            break
+        if tag == 0x0001:
+            ep = p
+            end = p + sz
+            if uncomp_sz == 0xFFFFFFFF and ep + 8 <= end:
+                uncomp_sz = struct.unpack("<Q", extra[ep:ep + 8])[0]
+                ep += 8
+            if comp_sz == 0xFFFFFFFF and ep + 8 <= end:
+                comp_sz = struct.unpack("<Q", extra[ep:ep + 8])[0]
+                ep += 8
+            if local_off == 0xFFFFFFFF and ep + 8 <= end:
+                local_off = struct.unpack("<Q", extra[ep:ep + 8])[0]
+                ep += 8
+            break
+        p += sz
+    return uncomp_sz, comp_sz, local_off
+
+
+def _strip_zip64_extra(extra: bytes) -> bytes:
+    """Remove stale 0x0001 ZIP64 block from extra field while keeping WinZip AES(0x9901)/Unicode/NTFS intact."""
+    out = bytearray()
+    p = 0
+    while p + 4 <= len(extra):
+        tag, sz = struct.unpack("<HH", extra[p:p + 4])
+        nxt = p + 4 + sz
+        if nxt > len(extra):
+            break
+        if tag != 0x0001:
+            out.extend(extra[p:nxt])
+        p = nxt
+    return bytes(out)
+
+
 def _parse_cd_entries(cd_bytes: bytes) -> list[dict]:
-    """Parse PK\x01\x02 Central Directory records cleanly."""
+    """Parse PK\\x01\\x02 Central Directory records including ZIP64 0x0001 extra fields."""
     entries = []
     pos = 0
     while pos + 46 <= len(cd_bytes):
         if cd_bytes[pos:pos + 4] != b"PK\x01\x02":
             break
         fields = struct.unpack("<IHHHHHHIIIHHHHHII", cd_bytes[pos:pos + 46])
+        ver_made = fields[1]
+        ver_needed = fields[2]
+        flag_bits = fields[3]
         comp_method = fields[4]
+        dos_time = fields[5]
+        dos_date = fields[6]
         crc32 = fields[7]
         comp_sz = fields[8]
         uncomp_sz = fields[9]
         fname_len = fields[10]
         extra_len = fields[11]
         comment_len = fields[12]
+        int_attr = fields[14]
+        ext_attr = fields[15]
         local_off = fields[16]
-        flag_bits = fields[3]
-        fname_bytes = cd_bytes[pos + 46:pos + 46 + fname_len]
+
+        fn_start = pos + 46
+        ex_start = fn_start + fname_len
+        cm_start = ex_start + extra_len
+        fname_bytes = cd_bytes[fn_start:ex_start]
+        extra_bytes = cd_bytes[ex_start:cm_start]
+        comment_bytes = cd_bytes[cm_start:cm_start + comment_len]
+
+        if 0xFFFFFFFF in (uncomp_sz, comp_sz, local_off):
+            uncomp_sz, comp_sz, local_off = _parse_zip64_extra(extra_bytes, uncomp_sz, comp_sz, local_off)
+
         try:
             fname = fname_bytes.decode("utf-8" if (flag_bits & 0x800) else "cp949", errors="replace")
         except Exception:
@@ -50,13 +145,23 @@ def _parse_cd_entries(cd_bytes: bytes) -> list[dict]:
 
         entries.append({
             "filename": fname,
+            "fname_bytes": fname_bytes,
+            "ver_made": ver_made,
+            "ver_needed": ver_needed,
+            "flag_bits": flag_bits,
             "compress_type": comp_method,
+            "dos_time": dos_time,
+            "dos_date": dos_date,
             "crc32": crc32,
             "compress_size": comp_sz,
             "file_size": uncomp_sz,
             "local_offset": local_off,
+            "int_attr": int_attr,
+            "ext_attr": ext_attr,
+            "extra": extra_bytes,
+            "comment": comment_bytes,
         })
-        pos += 46 + fname_len + extra_len + comment_len
+        pos = cm_start + comment_len
     return entries
 
 
@@ -163,97 +268,308 @@ def _synthesize_office_boilerplate(ext: str, existing_names: set[str]) -> dict[s
     return files
 
 
+def _carve_forward_zip_entries(src, orig_size: int, enc_len: int, cancel_check: Callable[[], bool] | None = None) -> list[dict]:
+    """EOCD 누락/손상 시 enc_len 이후를 전진 스캔해 온전한 PK\\x03\\x04 엔트리를 수집한다."""
+    entries: list[dict] = []
+    scan_limit = min(orig_size, enc_len + 128 * 1024 * 1024)
+    pos = enc_len
+    overlap = 64
+    chunk_sz = 4 * 1024 * 1024
+    while pos < scan_limit:
+        _check_cancel(cancel_check)
+        src.seek(pos)
+        buf = src.read(min(chunk_sz, scan_limit - pos))
+        if len(buf) < 30:
+            break
+        cur = 0
+        while True:
+            idx = buf.find(b"PK\x03\x04", cur)
+            if idx == -1 or idx + 30 > len(buf):
+                break
+            abs_off = pos + idx
+            lhdr = buf[idx:idx + 30]
+            _, ver_needed, flag_bits, comp_method, dos_time, dos_date, crc32, comp_sz, uncomp_sz, l_fn_len, l_ex_len = struct.unpack(
+                "<IHHHHHIIIHH", lhdr
+            )
+            data_start = abs_off + 30 + l_fn_len + l_ex_len
+            if (flag_bits & 0x08) == 0 and 0 < l_fn_len <= 512 and comp_sz > 0 and data_start + comp_sz <= orig_size:
+                src.seek(abs_off + 30)
+                fn_bytes = src.read(l_fn_len)
+                ex_bytes = src.read(l_ex_len) if l_ex_len else b""
+                if 0xFFFFFFFF in (comp_sz, uncomp_sz):
+                    uncomp_sz, comp_sz, _ = _parse_zip64_extra(ex_bytes, uncomp_sz, comp_sz, 0)
+                if data_start + comp_sz <= orig_size:
+                    try:
+                        fname = fn_bytes.decode("utf-8" if (flag_bits & 0x800) else "cp949", errors="replace")
+                    except Exception:
+                        fname = fn_bytes.decode("utf-8", errors="replace")
+                    entries.append({
+                        "filename": fname,
+                        "fname_bytes": fn_bytes,
+                        "ver_made": 45,
+                        "ver_needed": ver_needed,
+                        "flag_bits": flag_bits,
+                        "compress_type": comp_method,
+                        "dos_time": dos_time,
+                        "dos_date": dos_date,
+                        "crc32": crc32,
+                        "compress_size": comp_sz,
+                        "file_size": uncomp_sz,
+                        "local_offset": abs_off,
+                        "int_attr": 0,
+                        "ext_attr": 0,
+                        "extra": ex_bytes,
+                        "comment": b"",
+                    })
+                    cur = idx + 30 + l_fn_len + l_ex_len
+                    continue
+            cur = idx + 4
+        if pos + len(buf) >= scan_limit:
+            break
+        pos += max(1, len(buf) - overlap)
+    return entries
+
+
+def _write_raw_zip_entries(
+    src,
+    out_path: str,
+    entries_with_data_off: list[tuple[dict, int]],
+    cancel_check: Callable[[], bool] | None = None,
+) -> None:
+    """암호화(WinZip AES method=99 포함)·ZIP64·대용량 ZIP 엔트리를 재압축 없이 원문 스트림 그대로 무결성 재조립한다."""
+    cd_records = bytearray()
+    any_z64 = len(entries_with_data_off) >= 0xFFFF
+
+    with open(out_path, "wb") as dst:
+        for ent, data_start in entries_with_data_off:
+            _check_cancel(cancel_check)
+            new_loff = dst.tell()
+            comp_sz = ent["compress_size"]
+            uncomp_sz = ent["file_size"]
+            new_flags = ent["flag_bits"] & ~0x0008  # Data Descriptor 플래그 해제 (헤더에 크기 명시)
+            base_extra = _strip_zip64_extra(ent.get("extra", b""))
+            fn_bytes = ent["fname_bytes"]
+
+            need_lfh_z64 = comp_sz >= 0xFFFFFFFF or uncomp_sz >= 0xFFFFFFFF
+            lfh_extra = base_extra
+            if need_lfh_z64:
+                any_z64 = True
+                lfh_extra += struct.pack("<HHQQ", 0x0001, 16, uncomp_sz, comp_sz)
+
+            ver_need = max(ent.get("ver_needed", 20), 45 if (need_lfh_z64 or new_loff >= 0xFFFFFFFF) else 20)
+            lfh = struct.pack(
+                "<IHHHHHIIIHH",
+                0x04034B50,
+                ver_need,
+                new_flags,
+                ent["compress_type"],
+                ent.get("dos_time", 0),
+                ent.get("dos_date", 0),
+                ent["crc32"],
+                0xFFFFFFFF if need_lfh_z64 else comp_sz,
+                0xFFFFFFFF if need_lfh_z64 else uncomp_sz,
+                len(fn_bytes),
+                len(lfh_extra),
+            )
+            dst.write(lfh + fn_bytes + lfh_extra)
+
+            src.seek(data_start)
+            rem = comp_sz
+            buf_sz = 4 * 1024 * 1024
+            while rem > 0:
+                _check_cancel(cancel_check)
+                chunk = src.read(min(buf_sz, rem))
+                if not chunk:
+                    break
+                dst.write(chunk)
+                rem -= len(chunk)
+
+            cd_z64_vals: list[int] = []
+            if uncomp_sz >= 0xFFFFFFFF:
+                cd_z64_vals.append(uncomp_sz)
+            if comp_sz >= 0xFFFFFFFF:
+                cd_z64_vals.append(comp_sz)
+            if new_loff >= 0xFFFFFFFF:
+                cd_z64_vals.append(new_loff)
+            cd_extra = base_extra
+            if cd_z64_vals:
+                any_z64 = True
+                cd_extra += struct.pack(f"<HH{len(cd_z64_vals)}Q", 0x0001, 8 * len(cd_z64_vals), *cd_z64_vals)
+
+            cm_bytes = ent.get("comment", b"")
+            cd_rec = struct.pack(
+                "<IHHHHHHIIIHHHHHII",
+                0x02014B50,
+                max(ent.get("ver_made", 45), 45 if cd_z64_vals else 20),
+                45 if cd_z64_vals else ver_need,
+                new_flags,
+                ent["compress_type"],
+                ent.get("dos_time", 0),
+                ent.get("dos_date", 0),
+                ent["crc32"],
+                0xFFFFFFFF if comp_sz >= 0xFFFFFFFF else comp_sz,
+                0xFFFFFFFF if uncomp_sz >= 0xFFFFFFFF else uncomp_sz,
+                len(fn_bytes),
+                len(cd_extra),
+                len(cm_bytes),
+                0,
+                ent.get("int_attr", 0),
+                ent.get("ext_attr", 0),
+                0xFFFFFFFF if new_loff >= 0xFFFFFFFF else new_loff,
+            )
+            cd_records.extend(cd_rec + fn_bytes + cd_extra + cm_bytes)
+
+        cd_off = dst.tell()
+        dst.write(cd_records)
+        cd_sz = len(cd_records)
+        n_ent = len(entries_with_data_off)
+
+        if any_z64 or cd_off >= 0xFFFFFFFF or cd_sz >= 0xFFFFFFFF or n_ent >= 0xFFFF:
+            z64_eocd_off = dst.tell()
+            dst.write(struct.pack("<IQHHIIQQQQ", 0x06064B50, 44, 45, 45, 0, 0, n_ent, n_ent, cd_sz, cd_off))
+            dst.write(struct.pack("<IIQI", 0x07064B50, 0, z64_eocd_off, 1))
+        dst.write(struct.pack(
+            "<IHHHHIIH",
+            0x06054B50, 0, 0,
+            min(n_ent, 0xFFFF), min(n_ent, 0xFFFF),
+            min(cd_sz, 0xFFFFFFFF), min(cd_off, 0xFFFFFFFF), 0,
+        ))
+
+
 def recover_and_verify_archive(
-    src_nsm_path: str, out_path: str, orig_size: int, enc_len: int, orig_ext: str
+    src_nsm_path: str,
+    out_path: str,
+    orig_size: int,
+    enc_len: int,
+    orig_ext: str,
+    cancel_check: Callable[[], bool] | None = None,
 ) -> tuple[str, dict]:
-    """Carve intact ZIP/Office/EPUB entries past encrypted prefix and verify archive integrity."""
+    """Carve intact ZIP/ZIP64/AES/Office/EPUB entries past encrypted prefix and verify archive integrity."""
+    _check_cancel(cancel_check)
     ext = orig_ext.lower()
     kept = 0
     total_cd = 0
     synthesized = 0
 
     with open(src_nsm_path, "rb") as src:
-        # Read tail window to find EOCD + Central Directory
-        tail_len = min(8 * 1024 * 1024, orig_size)
+        entries: list[dict] = []
+        used_forward_carve = False
+        tail_len = min(16 * 1024 * 1024, orig_size)
         src.seek(orig_size - tail_len)
         tail_buf = src.read(tail_len)
-        total_entries, cd_size, cd_offset = _find_eocd_and_cd(tail_buf, orig_size, enc_len)
 
-        if cd_offset < enc_len or cd_offset + cd_size > orig_size:
-            raise ValueError(f"ZIP Central Directory overlaps encrypted zone (cd_off={cd_offset}, enc_len={enc_len})")
+        try:
+            _, cd_size, cd_offset = _find_eocd_and_cd(tail_buf, orig_size, enc_len)
+            if cd_offset < enc_len or cd_offset + cd_size > orig_size:
+                raise ValueError(f"CD overlaps encrypted zone (cd_off={cd_offset}, enc_len={enc_len})")
+            src.seek(cd_offset)
+            cd_bytes = src.read(cd_size)
+            entries = _parse_cd_entries(cd_bytes)
+        except Exception:
+            entries = _carve_forward_zip_entries(src, orig_size, enc_len, cancel_check=cancel_check)
+            used_forward_carve = True
 
-        src.seek(cd_offset)
-        cd_bytes = src.read(cd_size)
-        entries = _parse_cd_entries(cd_bytes)
         total_cd = len(entries)
         if not entries:
-            raise ValueError("No valid ZIP Central Directory entries found")
+            raise UnrecoverableFormatError("유효한 ZIP/ZIP64 엔트리가 암호화 구간 이후에 존재하지 않습니다.")
 
-        surviving_map: dict[str, tuple[int, int, int, int]] = {}
-        # Scan each local file header completely in unencrypted area (>= enc_len)
-        with zipfile.ZipFile(out_path, "w", compression=zipfile.ZIP_DEFLATED, allowZip64=True) as zout:
-            for ent in entries:
-                fname = ent["filename"]
-                if fname.endswith("/"):
+        # 1단계: 온전한(PK\x03\x04 헤더 + 비제로 페이로드 + enc_len 이후) 엔트리만 필터링 (sparse hole 00000000 스킵)
+        valid_raw_members: list[tuple[dict, int]] = []
+        plain_members: list[tuple[dict, bytes]] = []
+        has_encrypted_or_exotic = False
+        large_or_zip64 = False
+
+        for ent in entries:
+            _check_cancel(cancel_check)
+            fname = ent["filename"]
+            if fname.endswith("/"):
+                continue
+            loff = ent["local_offset"]
+            if loff < enc_len:
+                continue
+            src.seek(loff)
+            lhdr = src.read(30)
+            if len(lhdr) < 30 or lhdr[:4] != b"PK\x03\x04":
+                continue
+            l_fn_len, l_ex_len = struct.unpack("<HH", lhdr[26:30])
+            data_start = loff + 30 + l_fn_len + l_ex_len
+            comp_sz = ent["compress_size"]
+            if data_start < enc_len or data_start + comp_sz > orig_size:
+                continue
+
+            is_enc = bool(ent["flag_bits"] & 0x01)
+            ctype = ent["compress_type"]
+            if is_enc or ctype not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+                # WinZip AES(99), BZIP2(12), LZMA(14), PKZIP 암호화 엔트리 -> 앞 64B 제로홀 여부만 검사
+                src.seek(data_start)
+                head_sample = src.read(min(64, comp_sz))
+                if comp_sz >= 64 and head_sample == b"\x00" * 64:
                     continue
-                loff = ent["local_offset"]
-                if loff < enc_len:
-                    continue
-                src.seek(loff)
-                lhdr = src.read(30)
-                if len(lhdr) < 30 or lhdr[:4] != b"PK\x03\x04":
-                    continue
-                l_fn_len, l_ex_len = struct.unpack("<HH", lhdr[26:30])
-                data_start = loff + 30 + l_fn_len + l_ex_len
-                comp_sz = ent["compress_size"]
-                if data_start < enc_len or data_start + comp_sz > orig_size:
+                has_encrypted_or_exotic = True
+                valid_raw_members.append((ent, data_start))
+            else:
+                if comp_sz >= 128 * 1024 * 1024 or ent["file_size"] >= 0xFFFFFFFF:
+                    large_or_zip64 = True
+                    valid_raw_members.append((ent, data_start))
                     continue
                 src.seek(data_start)
                 comp_payload = src.read(comp_sz)
-
+                if len(comp_payload) != comp_sz:
+                    continue
                 try:
-                    if ent["compress_type"] == zipfile.ZIP_STORED:
-                        raw = comp_payload
-                    elif ent["compress_type"] == zipfile.ZIP_DEFLATED:
-                        import zlib
-                        raw = zlib.decompress(comp_payload, -zlib.MAX_WBITS)
-                    else:
+                    raw = comp_payload if ctype == zipfile.ZIP_STORED else zlib.decompress(comp_payload, -zlib.MAX_WBITS)
+                    if (zlib.crc32(raw) & 0xFFFFFFFF) != ent["crc32"]:
                         continue
-                    import zlib as _z
-                    if (_z.crc32(raw) & 0xFFFFFFFF) != ent["crc32"]:
-                        continue
-                    # Write EPUB mimetype stored uncompressed first if needed
+                    plain_members.append((ent, raw))
+                    valid_raw_members.append((ent, data_start))
+                except Exception:
+                    continue
+
+        if not valid_raw_members:
+            raise UnrecoverableFormatError(
+                f"암호화 구간(enc_len={enc_len}) 이후 온전한 아카이브 멤버가 0개입니다 (total_cd={total_cd})."
+            )
+
+        kept = len(valid_raw_members)
+        if has_encrypted_or_exotic or large_or_zip64:
+            _write_raw_zip_entries(src, out_path, valid_raw_members, cancel_check=cancel_check)
+        else:
+            surviving_names: set[str] = set()
+            with zipfile.ZipFile(out_path, "w", compression=zipfile.ZIP_DEFLATED, allowZip64=True) as zout:
+                for ent, raw in plain_members:
+                    fname = ent["filename"]
                     if ext == ".epub" and fname == "mimetype":
                         zout.writestr(fname, raw, compress_type=zipfile.ZIP_STORED)
                     else:
                         zout.writestr(fname, raw)
-                    surviving_map[fname] = (1, 0, 0, 0)
-                    kept += 1
-                except Exception:
-                    continue
+                    surviving_names.add(fname)
+                synth_files = _synthesize_office_boilerplate(ext, surviving_names)
+                for sname, sbytes in synth_files.items():
+                    if ext == ".epub" and sname == "mimetype":
+                        zout.writestr(sname, sbytes, compress_type=zipfile.ZIP_STORED)
+                    else:
+                        zout.writestr(sname, sbytes)
+                    synthesized += 1
 
-            # Inject missing Office / EPUB boilerplate entries destroyed inside [0..enc_len]
-            if kept == 0:
-                raise ValueError("Zero surviving intact archive entries found past encrypted header")
-
-            synth_files = _synthesize_office_boilerplate(ext, set(surviving_map.keys()))
-            for sname, sbytes in synth_files.items():
-                if ext == ".epub" and sname == "mimetype":
-                    zout.writestr(sname, sbytes, compress_type=zipfile.ZIP_STORED)
-                else:
-                    zout.writestr(sname, sbytes)
-                synthesized += 1
-
-    # Structural verification via zipfile.testzip() + XML parse for Office
+    # 검증: 비암호화 ZIP/Office는 zipfile.testzip() + XML 파싱, AES/ZIP64는 zipfile infolist + 7z l -slt
     with zipfile.ZipFile(out_path, "r") as zver:
-        bad = zver.testzip()
-        if bad is not None:
-            raise RuntimeError(f"ZIP CRC verification failed on member: {bad}")
-        names = zver.namelist()
-        if ext in (".docx", ".xlsx", ".pptx", ".epub"):
-            for req in names:
-                if req.lower().endswith(".xml") and req in ("[Content_Types].xml", "_rels/.rels", "word/document.xml", "xl/workbook.xml", "ppt/presentation.xml"):
-                    ET.fromstring(zver.read(req))
+        infos = zver.infolist()
+        if len(infos) < kept:
+            raise RuntimeError(f"ZIP central directory mismatch ({len(infos)} < {kept})")
+        if not has_encrypted_or_exotic and not large_or_zip64:
+            bad = zver.testzip()
+            if bad is not None:
+                raise RuntimeError(f"ZIP CRC verification failed on member: {bad}")
+            if ext in (".docx", ".xlsx", ".pptx", ".epub"):
+                for req in zver.namelist():
+                    if req.lower().endswith(".xml") and req in ("[Content_Types].xml", "_rels/.rels", "word/document.xml", "xl/workbook.xml", "ppt/presentation.xml"):
+                        ET.fromstring(zver.read(req))
 
-    detail = f"ZipFile testzip OK: {kept}/{total_cd} original entries + {synthesized} synthesized metadata"
-    return f"zip_cd_carving({kept}/{total_cd})", {"ok": True, "kept": kept, "total": total_cd, "synthesized": synthesized, "detail": detail}
+    if (has_encrypted_or_exotic or large_or_zip64) and shutil.which("7z"):
+        r7 = subprocess.run(["7z", "l", "-slt", out_path], capture_output=True, text=True, timeout=60)
+        if r7.returncode != 0 or "Errors:" in (r7.stdout + r7.stderr):
+            raise RuntimeError(f"7z ZIP64/AES structure check failed: {(r7.stderr or r7.stdout)[:200]}")
+
+    mode_tag = "zip_forward_carving" if used_forward_carve else ("zip64_aes_raw" if has_encrypted_or_exotic else "zip_cd_carving")
+    detail = f"Archive OK ({mode_tag}): {kept}/{total_cd} entries" + (f" + {synthesized} synthesized metadata" if synthesized else "")
+    return f"{mode_tag}({kept}/{total_cd})", {"ok": True, "kept": kept, "total": total_cd, "synthesized": synthesized, "detail": detail}
