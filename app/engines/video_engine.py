@@ -2611,7 +2611,7 @@ def recover_and_verify_video(
                         mf.seek(mdat_off)
                         mdat_probe = mf.read(min(4 * 1024 * 1024, max(0, orig_size - mdat_off)))
                         chunk_samples = _get_samples_in_chunks(
-                            layout["v_stsc"], layout["stsz_list"], layout["v_stco"], max_samples=3
+                            layout["stsc_entries"], layout["stsz_list"], layout["v_stco"], max_samples=3
                         )
                         for _, s_off, s_len in chunk_samples:
                             if 0 < s_len <= 4 * 1024 * 1024 and s_off + s_len <= orig_size:

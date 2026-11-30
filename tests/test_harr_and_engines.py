@@ -537,7 +537,8 @@ class TestHarrAndEngines(unittest.TestCase):
                 [
                     "ffmpeg", "-y", "-v", "error",
                     "-f", "lavfi", "-i", "testsrc=size=1280x536:rate=24:d=0.5",
-                    "-c:v", "libx264", "-profile:v", "high", "-x264-params", "ref=4:bframes=2:deblock=-1,-1",
+                    "-c:v", "libx264", "-profile:v", "high", "-movflags", "+faststart",
+                    "-x264-params", "ref=4:bframes=2:deblock=-1,-1",
                     "-pix_fmt", "yuv420p", str(raw_mp4),
                 ],
                 check=True,
@@ -547,9 +548,11 @@ class TestHarrAndEngines(unittest.TestCase):
             mdat_idx = raw_b.find(b"mdat")
             stsz_idx = raw_b.find(b"stsz")
             stco_idx = raw_b.find(b"stco")
+            avcc_idx = raw_b.find(b"avcC")
             self.assertNotEqual(mdat_idx, -1)
+            self.assertNotEqual(avcc_idx, -1)
             c0 = struct.unpack(">I", raw_b[stco_idx + 12:stco_idx + 16])[0]
-            s0_sz = struct.unpack(">I", raw_b[stsz_idx + 16:stsz_idx + 20])[0]
+            s0_sz = struct.unpack(">I", raw_b[stsz_idx + 20:stsz_idx + 24])[0]
             s0_bytes = raw_b[c0:c0 + s0_sz]
             cands = _synthesize_codec_candidates(
                 raw_b[mdat_idx - 4:mdat_idx + 4 + 65536],
@@ -559,6 +562,18 @@ class TestHarrAndEngines(unittest.TestCase):
                 raw_samples=[s0_bytes],
             )
             self.assertTrue(any(w == 1280 and 528 <= h <= 560 for _, w, h, _ in cands), f"Unexpected cands: {[(w, h) for _, w, h, _ in cands]}")
+
+            # Isolated no-sibling Faststart MP4 recovery with encrypted avcC exercises stsc_entries + synthesis end-to-end
+            no_sib_dir = self.tmp / "isolated_faststart"
+            no_sib_dir.mkdir(parents=True, exist_ok=True)
+            enc_cut = avcc_idx + 16
+            self.assertLess(enc_cut, stsz_idx)
+            nsm_iso = no_sib_dir / "Movie.1080p.WEB-DL.nsm"
+            nsm_iso.write_bytes(make_harr_nsm(raw_b, "mp4", enc_len=enc_cut))
+            out_iso = no_sib_dir / "out_iso.mp4"
+            m_iso, v_iso = recover_and_verify_file(str(nsm_iso), str(out_iso), parse_harr_footer_file(nsm_iso))
+            self.assertTrue(v_iso["ok"], v_iso)
+            self.assertIn("faststart", m_iso)
 
             # Spurious 00 00 01 65 bytes inside unrecoverable .tmp must fail 4MB precheck fast
             fake_tmp = (b"\x00" * 5000) + b"\x00\x00\x01\x65\x88\x84\x00\x00\x00\x01\x41" + (b"\x55" * 16000)
