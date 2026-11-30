@@ -694,7 +694,7 @@ class TestHarrAndEngines(unittest.TestCase):
 
     def test_run_ffmpeg_large_pipe_and_devnull(self):
         import sys
-        from app.engines.video_engine import _run_ffmpeg
+        from app.engines.video_engine import _detect_video_codec_from_nals, _parse_sps_wh, _run_ffmpeg
 
         res = _run_ffmpeg(
             [
@@ -707,6 +707,16 @@ class TestHarrAndEngines(unittest.TestCase):
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertEqual(len(res.stdout), 160000)
         self.assertEqual(len(res.stderr), 160000)
+
+        # Truncated SPS and spurious 00 00 01 67 inside length-prefixed AVCC slice must not crash
+        with self.assertRaises(ValueError):
+            _parse_sps_wh(b"\x67\x64\x00\x29")
+        fake_slice = b"\x65\x88\x84" + (b"\x00\x00\x01\x67\x64\x00\x01\x68\xef\x80") + (b"\x11" * 40)
+        avcc_sample = struct.pack(">I", len(fake_slice)) + fake_slice
+        kind, priv, w, h = _detect_video_codec_from_nals([avcc_sample], filename_hint="Scarface.1080p.BluRay.x264.mkv")
+        self.assertEqual(kind, "avc")
+        self.assertIsNone(priv)
+        self.assertEqual((w, h), (1920, 1080))
 
 
 if __name__ == "__main__":

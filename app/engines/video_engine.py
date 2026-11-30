@@ -590,6 +590,8 @@ def _scan_keyframes_in_mdat(
 
 
 def _parse_sps_wh(sps: bytes) -> tuple[int, int]:
+    if len(sps) < 4:
+        raise ValueError("Truncated H.264 SPS")
     rbsp = bytearray()
     i = 1
     while i < len(sps):
@@ -604,8 +606,13 @@ def _parse_sps_wh(sps: bytes) -> tuple[int, int]:
         def __init__(self, d: bytes):
             self.d = d
             self.p = 0
+            self.total_bits = len(d) * 8
 
         def u(self, n: int) -> int:
+            if n <= 0:
+                return 0
+            if self.p + n > self.total_bits:
+                raise ValueError("Truncated H.264 SPS")
             v = 0
             for _ in range(n):
                 b = (self.d[self.p >> 3] >> (7 - (self.p & 7))) & 1
@@ -617,6 +624,8 @@ def _parse_sps_wh(sps: bytes) -> tuple[int, int]:
             z = 0
             while self.u(1) == 0:
                 z += 1
+                if z > 31:
+                    raise ValueError("Invalid H.264 SPS Exp-Golomb")
             return ((1 << z) - 1) + self.u(z)
 
         def se(self) -> int:
@@ -652,7 +661,10 @@ def _parse_sps_wh(sps: bytes) -> tuple[int, int]:
         br.u(1)
         br.se()
         br.se()
-        for _ in range(br.ue()):
+        cnt = br.ue()
+        if cnt > 256:
+            raise ValueError("Invalid H.264 SPS ref frames in POC cycle")
+        for _ in range(cnt):
             br.se()
     br.ue()
     br.u(1)
@@ -668,6 +680,8 @@ def _parse_sps_wh(sps: bytes) -> tuple[int, int]:
         cl, cr, ct, cb = br.ue(), br.ue(), br.ue(), br.ue()
         w -= 2 * (cl + cr)
         h -= 2 * (ct + cb)
+    if w < 16 or h < 16 or w > 8192 or h > 8192:
+        raise ValueError(f"Implausible H.264 SPS dimensions: {w}x{h}")
     return w, h
 
 
@@ -688,7 +702,10 @@ def extract_avcc_from_mp4_head(head_bytes: bytes) -> tuple[bytes, int, int] | No
     if 16 + sps_len > len(avcc_box):
         return None
     sps = avcc_box[16:16 + sps_len]
-    w, h = _parse_sps_wh(sps)
+    try:
+        w, h = _parse_sps_wh(sps)
+    except ValueError:
+        return None
     return avcc_box, w, h
 
 
@@ -1378,20 +1395,33 @@ def _detect_video_codec_from_nals(
     for payload in samples:
         if not payload:
             continue
-        if b"\x00\x00\x01" in payload[:1024]:
-            parts = [p for p in payload.split(b"\x00\x00\x01") if p]
-            scan_nals([p[:-1] if p.endswith(b"\x00") else p for p in parts])
         len4 = _iter_len4_nals(payload)
         if len4:
             scan_nals(len4)
+        elif b"\x00\x00\x01" in payload[:1024]:
+            parts = [p for p in payload.split(b"\x00\x00\x01") if p]
+            scan_nals([p[:-1] if p.endswith(b"\x00") else p for p in parts])
 
-    if vps and sps_hevc and pps_hevc:
-        w, h, cf, bdl, bdc = _parse_hevc_sps_info(sps_hevc)
-        return "hevc", bytes(_build_hvcc(vps, sps_hevc, pps_hevc, cf, bdl, bdc)), w, h
-    if sps_h264 and pps_h264:
-        w, h = _parse_sps_wh(sps_h264)
-        avcc = _make_avcc_from_sps_pps(sps_h264, pps_h264)
-        return "avc", avcc[8:], w, h
+    if vps and sps_hevc and pps_hevc and len(sps_hevc) >= 6:
+        try:
+            w, h, cf, bdl, bdc = _parse_hevc_sps_info(sps_hevc)
+            if 16 <= w <= 8192 and 16 <= h <= 8192:
+                return "hevc", bytes(_build_hvcc(vps, sps_hevc, pps_hevc, cf, bdl, bdc)), w, h
+        except Exception:
+            pass
+    if (
+        sps_h264
+        and pps_h264
+        and len(sps_h264) >= 5
+        and len(pps_h264) >= 3
+        and sps_h264[1] in (66, 77, 88, 100, 110, 122, 244, 44, 83, 86, 118, 128, 138, 139, 134)
+    ):
+        try:
+            w, h = _parse_sps_wh(sps_h264)
+            avcc = _make_avcc_from_sps_pps(sps_h264, pps_h264)
+            return "avc", avcc[8:], w, h
+        except Exception:
+            pass
 
     res_hint = _guess_resolutions_from_filename(filename_hint)[0]
     low = (filename_hint or "").lower()
