@@ -172,9 +172,12 @@ class GoogleDriveClient:
 
             if need_refresh:
                 cmd = [RCLONE_BIN, "about", f"{sec_name}:", "--config", str(self.conf_path), "--timeout", "20s"]
-                subprocess.run(cmd, capture_output=True, text=True, timeout=30)
-                cp.read(str(self.conf_path), encoding="utf-8")
-                self._last_refresh_ts = time.time()
+                try:
+                    subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+                    cp.read(str(self.conf_path), encoding="utf-8")
+                    self._last_refresh_ts = time.time()
+                except FileNotFoundError:
+                    self._last_refresh_ts = time.time()
 
             tok_raw = cp[sec_name].get("token", "{}")
             tok = json.loads(tok_raw)

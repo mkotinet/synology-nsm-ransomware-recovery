@@ -321,6 +321,7 @@ class TestHarrAndEngines(unittest.TestCase):
             check=True,
         )
         raw_mp4 = bytearray(mp4_orig.read_bytes())
+        from app.engines.video_engine import _shift_stco_box, _box, _iter_mp4_boxes
         mdat_pos = raw_mp4.find(b"mdat") - 4
         ftyp_end = raw_mp4.find(b"moov") - 4
         ftyp_b = bytes(raw_mp4[:ftyp_end])
@@ -328,7 +329,6 @@ class TestHarrAndEngines(unittest.TestCase):
         free_pre = _box(b"free", b"\x00" * 4000)
         free_post = _box(b"free", b"\x00" * (4 * 1024 * 1024 + 512 * 1024))
         total_shift = len(free_pre) + len(free_post)
-        from app.engines.video_engine import _shift_stco_box, _box, _iter_mp4_boxes
         new_moov_inner = bytearray()
         for btp, p, p_in, b_end in _iter_mp4_boxes(moov_b, 8, len(moov_b)):
             if btp == b"trak":

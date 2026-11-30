@@ -1754,14 +1754,17 @@ def _recover_mkv_dynamic(
                 ["ffmpeg", "-y", "-v", "error", "-fflags", "+genpts", "-i", raw_mkv, "-map", "0:v:0", "-map", "0:a?", "-dn", "-sn", "-c", "copy", "-f", "matroska", tmp_out],
                 ["ffmpeg", "-y", "-v", "error", "-fflags", "+genpts", "-i", raw_mkv, "-map", "0:v:0", "-c", "copy", "-f", "matroska", tmp_out],
             ]
+            last_remux_err = ""
             for cmd in remux_attempts:
                 r = _run_ffmpeg(cmd, timeout=900, cancel_check=cancel_check)
-                if r.returncode == 0 and os.path.exists(tmp_out) and os.path.getsize(tmp_out) > 64 * 1024:
+                if r.returncode == 0 and os.path.exists(tmp_out) and os.path.getsize(tmp_out) > 2048:
                     return f"mkv_dynamic_remux(tracks={len(track_samples)}, v={video_tno}/{codec_kind}, kf_off={kf_cluster_off})"
+                if r.stderr:
+                    last_remux_err = r.stderr.strip()[:120]
             if priv is not None:
                 shutil.move(raw_mkv, tmp_out)
                 return f"mkv_raw(tracks={len(track_samples)}, v={video_tno}/{codec_kind}, kf_off={kf_cluster_off})"
-            raise RuntimeError(f"MKV remux failed and no CodecPrivate recovered (v={video_tno}/{codec_kind})")
+            raise RuntimeError(f"MKV remux failed and no CodecPrivate recovered (v={video_tno}/{codec_kind}): {last_remux_err}")
         finally:
             if os.path.exists(raw_mkv):
                 try:
