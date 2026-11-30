@@ -28,14 +28,14 @@ def _run_ffmpeg(
     cancel_check: Callable[[], bool] | None = None,
     input_bytes: bytes | None = None,
 ) -> subprocess.CompletedProcess:
-    """cancel_check 폴링과 대용량 파이프 입력 데드락 방지를 지원하는 FFmpeg 실행 헬퍼."""
+    """cancel_check 폴링과 대용량 파이프 입출력 데드락 방지를 지원하는 FFmpeg 실행 헬퍼."""
+    import threading
+
     _check_cancel(cancel_check)
-    stdin_pipe = subprocess.PIPE if input_bytes is not None else None
+    stdin_pipe = subprocess.PIPE if input_bytes is not None else subprocess.DEVNULL
     proc = subprocess.Popen(cmd, stdin=stdin_pipe, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     feed_thread = None
     if input_bytes is not None and proc.stdin is not None:
-        import threading
-
         stdin_stream = proc.stdin
 
         def _feed_stdin() -> None:
@@ -48,39 +48,66 @@ def _run_ffmpeg(
         feed_thread = threading.Thread(target=_feed_stdin, daemon=True)
         feed_thread.start()
 
-    def _detach_stdin() -> None:
+    out_chunks: list[bytes] = []
+    err_chunks: list[bytes] = []
+
+    def _drain(stream, sink: list[bytes]) -> None:
+        if stream is None:
+            return
+        try:
+            while True:
+                chunk = stream.read(65536)
+                if not chunk:
+                    break
+                sink.append(chunk)
+        except OSError:
+            pass
+        finally:
+            try:
+                stream.close()
+            except OSError:
+                pass
+
+    t_out = threading.Thread(target=_drain, args=(proc.stdout, out_chunks), daemon=True)
+    t_err = threading.Thread(target=_drain, args=(proc.stderr, err_chunks), daemon=True)
+    t_out.start()
+    t_err.start()
+
+    def _cleanup_streams() -> None:
         if feed_thread is not None:
             feed_thread.join(timeout=1.0)
             proc.stdin = None
+        t_out.join(timeout=2.0)
+        t_err.join(timeout=2.0)
 
     deadline = time.monotonic() + timeout
     poll_interval = 0.03
     while proc.poll() is None:
         if cancel_check and cancel_check():
             proc.kill()
-            _detach_stdin()
             try:
-                proc.communicate(timeout=3)
+                proc.wait(timeout=3)
             except Exception:
                 pass
+            _cleanup_streams()
             raise JobCancelledError("사용자에 의해 작업이 취소되었습니다.")
         if time.monotonic() > deadline:
             proc.kill()
-            _detach_stdin()
             try:
-                proc.communicate(timeout=3)
+                proc.wait(timeout=3)
             except Exception:
                 pass
+            _cleanup_streams()
             raise subprocess.TimeoutExpired(cmd, timeout)
         time.sleep(poll_interval)
         poll_interval = min(0.25, poll_interval * 1.5)
-    _detach_stdin()
-    out_b, err_b = proc.communicate()
+    proc.wait()
+    _cleanup_streams()
     return subprocess.CompletedProcess(
         cmd,
         proc.returncode,
-        stdout=out_b.decode("utf-8", "replace"),
-        stderr=err_b.decode("utf-8", "replace"),
+        stdout=b"".join(out_chunks).decode("utf-8", "replace"),
+        stderr=b"".join(err_chunks).decode("utf-8", "replace"),
     )
 
 

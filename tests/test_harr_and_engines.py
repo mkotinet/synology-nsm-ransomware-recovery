@@ -592,9 +592,9 @@ class TestHarrAndEngines(unittest.TestCase):
         proc = subprocess.run(
             [
                 "ffmpeg", "-y", "-v", "error",
-                "-f", "lavfi", "-i", "testsrc=size=1280x720:rate=24",
-                "-t", "2.5", "-c:v", "libx264", "-preset", "ultrafast",
-                "-pix_fmt", "yuv420p", "-g", "24", "-bf", "0",
+                "-f", "lavfi", "-i", "testsrc=size=1280x720:rate=12",
+                "-t", "6.5", "-c:v", "libx264", "-preset", "ultrafast",
+                "-pix_fmt", "yuv420p", "-g", "12", "-bf", "0",
                 "-f", "matroska", str(src_mkv),
             ],
             capture_output=True, text=True,
@@ -647,6 +647,7 @@ class TestHarrAndEngines(unittest.TestCase):
 
         self.assertIsNotNone(idr_pay)
         self.assertIsNotNone(p_pay)
+        self.assertGreater(len(tail_clusters), 0)
         self.assertTrue(ve._is_vcl_idr_payload(idr_pay))
         self.assertFalse(ve._is_vcl_idr_payload(p_pay))
 
@@ -655,7 +656,7 @@ class TestHarrAndEngines(unittest.TestCase):
             "a0",
             ve._mkv_elem("a1", b"\x81\x00\x00\x00" + p_pay) + ve._mkv_elem("fb", b"\xd6"),
         )
-        idr_sb = ve._mkv_elem("a3", b"\x81\x00\x2a\x80" + idr_pay)
+        idr_sb = ve._mkv_elem("a3", b"\x81\x00\x54\x80" + idr_pay)
         open_gop_c0 = ve._mkv_elem("1f43b675", ve._mkv_uint("e7", 0) + pre_bg + idr_sb)
 
         enc_len = 4096
@@ -676,7 +677,7 @@ class TestHarrAndEngines(unittest.TestCase):
         self.assertTrue(info["ok"], info)
         self.assertIn("mkv_dynamic_remux", method)
 
-        seek_cmds = [c for c in seen_cmds if "-ss" in c and str(out_open) in c]
+        seek_cmds = [c for c in seen_cmds if "-ss" in c and any(str(out_open) in a for a in c)]
         self.assertGreaterEqual(len(seek_cmds), 2, seen_cmds)
         for cmd in seek_cmds:
             ss_idx = cmd.index("-ss")
@@ -690,6 +691,22 @@ class TestHarrAndEngines(unittest.TestCase):
         nsm_bad.write_bytes(make_harr_nsm((b"\x00" * enc_len) + bad_c0, "mkv", enc_len=enc_len))
         with self.assertRaises(UnrecoverableFormatError):
             recover_and_verify_file(str(nsm_bad), str(self.tmp / "bad.mkv"), parse_harr_footer_file(nsm_bad))
+
+    def test_run_ffmpeg_large_pipe_and_devnull(self):
+        import sys
+        from app.engines.video_engine import _run_ffmpeg
+
+        res = _run_ffmpeg(
+            [
+                sys.executable, "-c",
+                "import sys; sys.stdout.write('A'*160000); sys.stderr.write('B'*160000); "
+                "assert sys.stdin.read() == ''",
+            ],
+            timeout=10,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(len(res.stdout), 160000)
+        self.assertEqual(len(res.stderr), 160000)
 
 
 if __name__ == "__main__":
