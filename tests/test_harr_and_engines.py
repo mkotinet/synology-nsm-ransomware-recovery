@@ -286,9 +286,11 @@ class TestHarrAndEngines(unittest.TestCase):
             subprocess.run(
                 [
                     "ffmpeg", "-y", "-v", "error",
-                    "-f", "lavfi", "-i", "testsrc=size=320x240:rate=24",
+                    "-f", "lavfi", "-i", "testsrc=size=640x360:rate=24",
                     "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000",
-                    "-t", "3.0", "-c:v", "libx265", "-pix_fmt", "yuv420p", "-c:a", "ac3",
+                    "-t", "4.0", "-c:v", "libx265", "-pix_fmt", "yuv420p",
+                    "-x265-params", "log-level=error:keyint=24",
+                    "-cluster_time_limit", "1000", "-c:a", "ac3",
                     str(mkv_orig),
                 ],
                 check=True,
@@ -305,14 +307,14 @@ class TestHarrAndEngines(unittest.TestCase):
         if not (shutil.which("ffmpeg") and shutil.which("ffprobe")):
             self.skipTest("ffmpeg/ffprobe not installed")
 
-        # 1) Faststart MP4 with free padding so mdat starts > 4.5MB past enc_len, plus corrupted avcC
+        # 1) Faststart BluRay-crop MP4 (1280x536) where free padding puts mdat > 4.5MB past enc_len & avcC is encrypted
         mp4_orig = self.tmp / "fast_big.mp4"
         subprocess.run(
             [
                 "ffmpeg", "-y", "-v", "error",
-                "-f", "lavfi", "-i", "testsrc=size=320x240:rate=24",
+                "-f", "lavfi", "-i", "testsrc=size=1280x536:rate=24",
                 "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100",
-                "-t", "2.5", "-c:v", "libx264", "-g", "24", "-movflags", "+faststart",
+                "-t", "2.0", "-c:v", "libx264", "-g", "24", "-movflags", "+faststart",
                 "-pix_fmt", "yuv420p", "-c:a", "aac",
                 str(mp4_orig),
             ],
@@ -320,25 +322,24 @@ class TestHarrAndEngines(unittest.TestCase):
         )
         raw_mp4 = bytearray(mp4_orig.read_bytes())
         mdat_pos = raw_mp4.find(b"mdat") - 4
-        pad_sz = 4 * 1024 * 1024 + 512 * 1024
-        # Build a clean file where stco/trak offsets shift by +pad_sz if needed:
-        # Easier & exact: insert 4.5MB inside moov udta BEFORE trak1, or encrypt 4KB covering avcC with stsc/stsz/stco shifted cleanly
-        from app.engines.video_engine import _shift_stco_box, _box, _iter_mp4_boxes
         ftyp_end = raw_mp4.find(b"moov") - 4
         ftyp_b = bytes(raw_mp4[:ftyp_end])
         moov_b = bytes(raw_mp4[ftyp_end:mdat_pos])
-        free_b = _box(b"free", b"\x00" * (pad_sz - 8))
+        free_pre = _box(b"free", b"\x00" * 4000)
+        free_post = _box(b"free", b"\x00" * (4 * 1024 * 1024 + 512 * 1024))
+        total_shift = len(free_pre) + len(free_post)
+        from app.engines.video_engine import _shift_stco_box, _box, _iter_mp4_boxes
         new_moov_inner = bytearray()
         for btp, p, p_in, b_end in _iter_mp4_boxes(moov_b, 8, len(moov_b)):
             if btp == b"trak":
-                new_moov_inner.extend(_shift_stco_box(moov_b[p:b_end], pad_sz))
+                new_moov_inner.extend(_shift_stco_box(moov_b[p:b_end], total_shift))
             else:
                 new_moov_inner.extend(moov_b[p:b_end])
         new_moov = _box(b"moov", bytes(new_moov_inner))
-        avcc_idx = (ftyp_b + new_moov).find(b"avcC")
-        # Encrypt just enough to wipe ftyp..avcC while leaving stsc/stsz/stco intact, and place >4.5MB free before mdat
-        enc_cut = max(4096, avcc_idx + 32)
-        shifted_mp4 = ftyp_b + new_moov + free_b + bytes(raw_mp4[mdat_pos:])
+        head_before_mdat = ftyp_b + free_pre + new_moov
+        avcc_idx = head_before_mdat.find(b"avcC")
+        enc_cut = max(4096, avcc_idx + 16)
+        shifted_mp4 = head_before_mdat + free_post + bytes(raw_mp4[mdat_pos:])
         nsm_fs = self.tmp / "big_faststart_720p.nsm"
         nsm_fs.write_bytes(make_harr_nsm(shifted_mp4, "mp4", enc_len=enc_cut))
         harr_fs = parse_harr_footer_file(nsm_fs)
