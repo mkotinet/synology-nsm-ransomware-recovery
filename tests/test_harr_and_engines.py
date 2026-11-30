@@ -445,8 +445,11 @@ class TestHarrAndEngines(unittest.TestCase):
             recover_and_verify_file(str(nsm_unrec_zip), str(self.tmp / "iso.zip"), parse_harr_footer_file(nsm_unrec_zip))
 
     def test_self_contained_exif_jpeg_pdf_objstm_and_cancel(self):
-        from PIL import Image
-        from pypdf import PdfReader
+        try:
+            from PIL import Image
+            from pypdf import PdfReader
+        except ImportError:
+            self.skipTest("Pillow/pypdf not installed in this Python runtime")
         import zlib as _z
         from app.harr import JobCancelledError, UnrecoverableFormatError
 
@@ -496,6 +499,73 @@ class TestHarrAndEngines(unittest.TestCase):
         nsm_bad_pdf.write_bytes(make_harr_nsm(empty_pdf, "pdf", enc_len=4096))
         with self.assertRaises(UnrecoverableFormatError):
             recover_and_verify_file(str(nsm_bad_pdf), str(self.tmp / "bad.pdf"), parse_harr_footer_file(nsm_bad_pdf))
+
+    def test_h264_binary_sps_builder_slice_solver_and_salvage_precheck(self):
+        from app.harr import UnrecoverableFormatError
+        from app.engines.video_engine import (
+            _build_h264_sps_pps,
+            _parse_sps_wh,
+            _solve_h264_idr_slice_params,
+            _synthesize_codec_candidates,
+        )
+
+        # 1) Pure-Python SPS/PPS builder produces accurate cropped dimensions via _parse_sps_wh
+        sps_808, pps_808 = _build_h264_sps_pps(1920, 808, prof=100, fn_m4=0, poc_type=0, poc_m4=2, init_qp=-5, t8x8=1)
+        self.assertEqual(sps_808[0], 0x67)
+        self.assertEqual(pps_808[0], 0x68)
+        self.assertEqual(_parse_sps_wh(sps_808), (1920, 808))
+
+        sps_534, _ = _build_h264_sps_pps(1280, 534, prof=100, fn_m4=0, poc_type=0, poc_m4=2, init_qp=-6, t8x8=1)
+        self.assertEqual(_parse_sps_wh(sps_534), (1280, 534))
+
+        # 2) Pure-Python slice header solver recovers real observed IDR header alignments
+        # Face Reader pattern (fn=0, pt=0, pm=2, bf=0, db=1 with deblock=1:-1:-1)
+        idr_face = bytes.fromhex("658884003b6ffef781bf32cb643faac9")
+        hdrs_face = _solve_h264_idr_slice_params(idr_face, {"cabac": "1", "deblock": "1:-1:-1"})
+        self.assertIn((0, 0, 2, 0, 1), hdrs_face[:3])
+
+        # Hulk mid-stream pattern (fn_m4=4, poc_m4=5, db=1, bf=0 — impossible at fn_m4=0)
+        idr_hulk = bytes.fromhex("65888018000f95ffe75e4f9aab15bac2")
+        hdrs_hulk = _solve_h264_idr_slice_params(idr_hulk, None)
+        self.assertTrue(all(h[0] >= 3 for h in hdrs_hulk))
+        self.assertIn((4, 0, 5, 0, 1), hdrs_hulk[:6])
+
+        # 3) End-to-end FFmpeg pipe solver + spurious Annex-B 4MB precheck when FFmpeg is present
+        if shutil.which("ffmpeg") and shutil.which("ffprobe"):
+            raw_mp4 = self.tmp / "crop_src.mp4"
+            subprocess.run(
+                [
+                    "ffmpeg", "-y", "-v", "error",
+                    "-f", "lavfi", "-i", "testsrc=size=1280x536:rate=24:d=0.5",
+                    "-c:v", "libx264", "-profile:v", "high", "-x264-params", "ref=4:bframes=2:deblock=-1,-1",
+                    "-pix_fmt", "yuv420p", str(raw_mp4),
+                ],
+                check=True,
+            )
+            # Strip moov head into mdat-only 4B AVCC sample so _synthesize_codec_candidates must solve SPS/PPS
+            raw_b = raw_mp4.read_bytes()
+            mdat_idx = raw_b.find(b"mdat")
+            stsz_idx = raw_b.find(b"stsz")
+            stco_idx = raw_b.find(b"stco")
+            self.assertNotEqual(mdat_idx, -1)
+            c0 = struct.unpack(">I", raw_b[stco_idx + 12:stco_idx + 16])[0]
+            s0_sz = struct.unpack(">I", raw_b[stsz_idx + 16:stsz_idx + 20])[0]
+            s0_bytes = raw_b[c0:c0 + s0_sz]
+            cands = _synthesize_codec_candidates(
+                raw_b[mdat_idx - 4:mdat_idx + 4 + 65536],
+                is_hevc=False,
+                filename_hint="Sample.Movie.1080p.WEB-DL.mp4",
+                tmp_dir=str(self.tmp),
+                raw_samples=[s0_bytes],
+            )
+            self.assertTrue(any(w == 1280 and 528 <= h <= 560 for _, w, h, _ in cands), f"Unexpected cands: {[(w, h) for _, w, h, _ in cands]}")
+
+            # Spurious 00 00 01 65 bytes inside unrecoverable .tmp must fail 4MB precheck fast
+            fake_tmp = (b"\x00" * 5000) + b"\x00\x00\x01\x65\x88\x84\x00\x00\x00\x01\x41" + (b"\x55" * 16000)
+            nsm_fake = self.tmp / "spurious_26M00S.mp4.nsm"
+            nsm_fake.write_bytes(make_harr_nsm(fake_tmp, "tmp", enc_len=4096))
+            with self.assertRaises(UnrecoverableFormatError):
+                recover_and_verify_file(str(nsm_fake), str(self.tmp / "spurious.mp4"), parse_harr_footer_file(nsm_fake))
 
 
 if __name__ == "__main__":

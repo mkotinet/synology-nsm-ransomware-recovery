@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import json
 import os
+import re
 import shutil
 import struct
 import subprocess
@@ -24,11 +26,26 @@ def _run_ffmpeg(
     cmd: list[str],
     timeout: int = 300,
     cancel_check: Callable[[], bool] | None = None,
+    input_bytes: bytes | None = None,
 ) -> subprocess.CompletedProcess:
-    """cancel_check 폴링을 지원하는 비차단 FFmpeg 실행 헬퍼."""
+    """cancel_check 폴링과 대용량 파이프 입력 데드락 방지를 지원하는 FFmpeg 실행 헬퍼."""
     _check_cancel(cancel_check)
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    stdin_pipe = subprocess.PIPE if input_bytes is not None else None
+    proc = subprocess.Popen(cmd, stdin=stdin_pipe, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if input_bytes is not None and proc.stdin is not None:
+        import threading
+
+        def _feed_stdin() -> None:
+            try:
+                proc.stdin.write(input_bytes)
+                proc.stdin.close()
+            except OSError:
+                pass
+
+        threading.Thread(target=_feed_stdin, daemon=True).start()
+
     deadline = time.monotonic() + timeout
+    poll_interval = 0.03
     while proc.poll() is None:
         if cancel_check and cancel_check():
             proc.kill()
@@ -44,7 +61,8 @@ def _run_ffmpeg(
             except Exception:
                 pass
             raise subprocess.TimeoutExpired(cmd, timeout)
-        time.sleep(0.25)
+        time.sleep(poll_interval)
+        poll_interval = min(0.25, poll_interval * 1.5)
     out_b, err_b = proc.communicate()
     return subprocess.CompletedProcess(
         cmd,
@@ -1240,12 +1258,12 @@ def _guess_resolutions_from_filename(filename_hint: str = "") -> list[tuple[int,
     if any(k in low for k in ("1080p", "fhd", "bluray", "bdrip", "web-dl", "webrip", "brrip")):
         ordered += [(1920, 1080), (1920, 800), (1920, 804), (1920, 808), (1920, 816), (1920, 1036), (1920, 1040), (1440, 1080)]
     if any(k in low for k in ("720p", "hd")):
-        ordered += [(1280, 720), (1280, 536), (1280, 544), (1280, 692)]
+        ordered += [(1280, 720), (1280, 536), (1280, 534), (1280, 544), (1280, 692)]
     if any(k in low for k in ("480p", "dvd")):
         ordered += [(854, 480), (720, 480), (640, 480)]
     defaults = [
-        (1920, 1080), (1920, 800), (1920, 804), (1920, 816), (1920, 1040),
-        (1280, 720), (1280, 536), (1440, 1080), (3840, 2160), (3840, 1600),
+        (1920, 1080), (1920, 800), (1920, 804), (1920, 808), (1920, 816), (1920, 1040),
+        (1280, 720), (1280, 544), (1280, 536), (1280, 534), (1440, 1080), (3840, 2160), (3840, 1600),
     ]
     seen: set[tuple[int, int]] = set()
     res: list[tuple[int, int]] = []
@@ -1442,18 +1460,502 @@ def _build_mkv_aux_track_entry(tno: int, unwrapped_samples: list[bytes], had_blo
     ))
 
 
-def _synthesize_codec_candidates(
+_H264_WIDTH_BY_MB = {
+    40: (640, 480),
+    45: (720, 480),
+    54: (864, 480),
+    60: (960, 540),
+    80: (1280, 534),
+    90: (1440, 810),
+    120: (1920, 800),
+    240: (3840, 1600),
+}
+
+_H264_HEIGHTS_BY_WIDTH = {
+    3840: [2160, 2076, 1608, 1600],
+    1920: [1080, 1040, 1036, 816, 808, 804, 800],
+    1440: [1080, 900, 810, 600],
+    1280: [720, 704, 688, 640, 544, 536, 534, 528],
+}
+
+_MB_ERR_RE = re.compile(r"MB\s+(\d+)\s+(\d+)")
+
+
+class _H264BitWriter:
+    """H.264 RBSP 비트스트림 및 Emulation-Prevention NAL 생성기."""
+
+    def __init__(self) -> None:
+        self.bits: list[int] = []
+
+    def w(self, val: int, n: int) -> None:
+        for i in range(n - 1, -1, -1):
+            self.bits.append((val >> i) & 1)
+
+    def ue(self, val: int) -> None:
+        v = val + 1
+        nb = v.bit_length()
+        self.bits.extend([0] * (nb - 1))
+        self.w(v, nb)
+
+    def se(self, val: int) -> None:
+        self.ue(0 if val == 0 else (2 * val - 1 if val > 0 else -2 * val))
+
+    def rbsp_bytes(self) -> bytes:
+        bits = list(self.bits) + [1]
+        while len(bits) % 8:
+            bits.append(0)
+        raw = bytearray()
+        for i in range(0, len(bits), 8):
+            byte = 0
+            for k in range(8):
+                byte = (byte << 1) | bits[i + k]
+            raw.append(byte)
+        nal = bytearray()
+        zeros = 0
+        for b in raw:
+            if zeros >= 2 and b <= 3:
+                nal.append(3)
+                zeros = 0
+            nal.append(b)
+            zeros = zeros + 1 if b == 0 else 0
+        return bytes(nal)
+
+
+def _strip_nal_epb(nal: bytes) -> bytes:
+    """NAL 헤더 이후 payload에서 0x00 0x00 0x03 에뮬레이션 방지 바이트를 제거한다."""
+    rb = bytearray()
+    i = 1
+    n = len(nal)
+    while i < n:
+        if i + 2 < n and nal[i] == 0 and nal[i + 1] == 0 and nal[i + 2] == 3:
+            rb.extend(b"\x00\x00")
+            i += 3
+        else:
+            rb.append(nal[i])
+            i += 1
+    return bytes(rb)
+
+
+def _build_h264_sps_pps(
+    w: int,
+    h: int,
+    prof: int = 100,
+    fn_m4: int = 0,
+    poc_type: int = 0,
+    poc_m4: int = 2,
+    init_qp: int = -3,
+    refs: int = 4,
+    cabac: int = 1,
+    t8x8: int = 1,
+    deblk: int = 1,
+    wp: int = 1,
+    wbp: int = 2,
+    bf: int = 0,
+    cqp: int = 0,
+) -> tuple[bytes, bytes]:
+    """파라미터 기반으로 Annex-B 호환 H.264 SPS(0x67)·PPS(0x68) NAL 유닛 쌍을 생성한다."""
+    level_idc = 51 if w >= 3840 else (41 if w >= 1920 else 31)
+    bw = _H264BitWriter()
+    bw.w(prof, 8)
+    bw.w(0, 8)
+    bw.w(level_idc, 8)
+    bw.ue(0)
+    if prof in (100, 110, 122, 244):
+        bw.ue(1)
+        bw.ue(0)
+        bw.ue(0)
+        bw.w(0, 1)
+        bw.w(0, 1)
+    bw.ue(fn_m4)
+    bw.ue(poc_type)
+    if poc_type == 0:
+        bw.ue(poc_m4)
+    bw.ue(max(1, refs))
+    bw.w(0, 1)
+    mw = max(1, (w + 15) // 16)
+    mh = max(1, (h + 15) // 16)
+    bw.ue(mw - 1)
+    bw.ue(mh - 1)
+    bw.w(1, 1)
+    bw.w(1, 1)
+    cb = (mh * 16 - h) // 2
+    cr = (mw * 16 - w) // 2
+    if cb > 0 or cr > 0:
+        bw.w(1, 1)
+        bw.ue(0)
+        bw.ue(max(0, cr))
+        bw.ue(0)
+        bw.ue(max(0, cb))
+    else:
+        bw.w(0, 1)
+    bw.w(0, 1)
+    sps = b"\x67" + bw.rbsp_bytes()
+
+    pb = _H264BitWriter()
+    pb.ue(0)
+    pb.ue(0)
+    pb.w(cabac, 1)
+    pb.w(bf, 1)
+    pb.ue(0)
+    pb.ue(max(0, refs - 1))
+    pb.ue(0)
+    pb.w(wp if prof != 66 else 0, 1)
+    pb.w(wbp if prof != 66 else 0, 2)
+    pb.se(init_qp)
+    pb.se(0)
+    pb.se(cqp)
+    pb.w(deblk, 1)
+    pb.w(0, 1)
+    pb.w(0, 1)
+    if prof == 100:
+        pb.w(t8x8, 1)
+        pb.w(0, 1)
+        pb.se(cqp)
+    pps = b"\x68" + pb.rbsp_bytes()
+    return sps, pps
+
+
+def _read_bits_ue(bitstr: str, pos: int) -> tuple[int | None, int]:
+    z = 0
+    n = len(bitstr)
+    while pos < n and bitstr[pos] == "0":
+        z += 1
+        pos += 1
+    if pos + z >= n:
+        return None, pos
+    return int(bitstr[pos:pos + z + 1], 2) - 1, pos + z + 1
+
+
+def _read_bits_se(bitstr: str, pos: int) -> tuple[int | None, int]:
+    u, pos = _read_bits_ue(bitstr, pos)
+    if u is None:
+        return None, pos
+    return ((u + 1) // 2 if (u & 1) else -(u // 2)), pos
+
+
+def _parse_sei_deblock(sei_opts: dict[str, str]) -> tuple[int | None, int | None, int | None]:
+    raw_db = sei_opts.get("deblock", "")
+    if not raw_db:
+        return None, None, None
+    parts = raw_db.split(":")
+    try:
+        en = int(parts[0])
+        a = int(parts[1]) if len(parts) >= 2 else 0
+        b = int(parts[2]) if len(parts) >= 3 else 0
+        return en, a, b
+    except ValueError:
+        return None, None, None
+
+
+def _solve_h264_idr_slice_params(
+    idr_nal: bytes,
+    sei_opts: dict[str, str] | None = None,
+) -> list[tuple[int, int, int, int, int]]:
+    """IDR 슬라이스 헤더 비트열과 정합하는 (fn_m4, poc_type, poc_m4, bf, deblk) 후보를 정렬 반환한다."""
+    defaults = [(0, 0, 2, 0, 1), (0, 0, 4, 0, 1), (4, 0, 5, 0, 1), (5, 0, 6, 0, 1), (0, 2, 0, 0, 1)]
+    if len(idr_nal) < 6:
+        return defaults
+    bitstr = "".join(f"{b:08b}" for b in _strip_nal_epb(idr_nal[:40]))
+    first_mb, p0 = _read_bits_ue(bitstr, 0)
+    slice_type, p0 = _read_bits_ue(bitstr, p0)
+    pps_id, p0 = _read_bits_ue(bitstr, p0)
+    if first_mb != 0 or slice_type not in (2, 7) or pps_id != 0:
+        return defaults
+
+    opts = sei_opts or {}
+    sei_db_en, sei_a, sei_b = _parse_sei_deblock(opts)
+    cabac_req = opts.get("cabac")
+    best_scores: dict[tuple[int, int, int, int, int], tuple[int, ...]] = {}
+
+    for fn_m4 in range(0, 8):
+        fn_len = fn_m4 + 4
+        if p0 + fn_len >= len(bitstr):
+            continue
+        if int(bitstr[p0:p0 + fn_len], 2) != 0:
+            continue
+        p1 = p0 + fn_len
+        idr_id, p1 = _read_bits_ue(bitstr, p1)
+        if idr_id is None or idr_id > 16:
+            continue
+        for pt in (0, 2):
+            pm_range = (0,) if pt == 2 else range(0, 8)
+            for pm in pm_range:
+                p2 = p1
+                if pt == 0:
+                    plen = pm + 4
+                    if p2 + plen >= len(bitstr) or int(bitstr[p2:p2 + plen], 2) != 0:
+                        continue
+                    p2 += plen
+                for bf in (0, 1):
+                    p3 = p2
+                    if bf and pt == 0:
+                        _, p3 = _read_bits_se(bitstr, p3)
+                    if p3 + 2 >= len(bitstr):
+                        continue
+                    p3 += 2  # no_output_of_prior_pics_flag + long_term_reference_flag
+                    qpd, p3 = _read_bits_se(bitstr, p3)
+                    if qpd is None or abs(qpd) > 25:
+                        continue
+                    for db in (1, 0):
+                        p4 = p3
+                        didc = a = bt = None
+                        if db:
+                            didc, p4 = _read_bits_ue(bitstr, p4)
+                            if didc is None or didc > 2:
+                                continue
+                            if didc != 1:
+                                a, p4 = _read_bits_se(bitstr, p4)
+                                bt, p4 = _read_bits_se(bitstr, p4)
+                                if a is None or bt is None or abs(a) > 6 or abs(bt) > 6:
+                                    continue
+                        rem = (8 - (p4 % 8)) % 8
+                        if p4 + rem > len(bitstr):
+                            continue
+                        aligned = all(c == "1" for c in bitstr[p4:p4 + rem])
+                        if cabac_req == "1" and not aligned:
+                            continue
+                        sei_miss = 0
+                        if sei_db_en is not None:
+                            if sei_db_en == 0:
+                                sei_miss = 0 if (db == 0 or didc == 1) else 1
+                            elif db != 1 or didc != 0 or a != sei_a or bt != sei_b:
+                                sei_miss = 1
+                        key = (fn_m4, pt, pm, bf, db)
+                        score = (
+                            sei_miss,
+                            0 if aligned else 1,
+                            bf,
+                            0 if db == 1 else 1,
+                            0 if idr_id == 0 else (1 if idr_id <= 8 else 2),
+                            0 if (fn_m4, pt, pm) == (0, 0, 2) else (1 if fn_m4 == 0 and pt == 0 else (2 if pt == 0 else 3)),
+                            0 if (-8 <= qpd <= 4) else 1,
+                            abs(qpd),
+                            idr_id,
+                            fn_m4,
+                            pm,
+                        )
+                        prev = best_scores.get(key)
+                        if prev is None or score < prev:
+                            best_scores[key] = score
+
+    if not best_scores:
+        return defaults
+    ordered = sorted(best_scores.items(), key=lambda kv: kv[1])
+    return [k for k, _ in ordered[:10]]
+
+
+def _extract_h264_samples_for_probe(
     probe_bytes: bytes,
-    is_hevc: bool,
-    filename_hint: str,
-    tmp_dir: str,
+    raw_samples: list[bytes] | None,
+) -> tuple[bytes, list[bytes]]:
+    """원본 샘플/프로브 버퍼에서 첫 IDR NAL과 프레임별 Annex-B 청크를 추출한다."""
+    sample_list = [s for s in (raw_samples or []) if s]
+    if not sample_list and probe_bytes:
+        start_pos = 8 if len(probe_bytes) > 8 and probe_bytes[4:8] == b"mdat" else 0
+        chunk = probe_bytes[start_pos:start_pos + 512 * 1024]
+        nals = _iter_len4_nals(chunk)
+        if nals:
+            cur = bytearray()
+            for n in nals:
+                cur.extend(struct.pack(">I", len(n)) + n)
+                if (n[0] & 0x1F) in (1, 5):
+                    sample_list.append(bytes(cur))
+                    cur.clear()
+                    if len(sample_list) >= 2:
+                        break
+        elif b"\x00\x00\x01" in chunk:
+            sample_list.append(chunk)
+
+    first_idr = b""
+    frame_blobs: list[bytes] = []
+    for sample in sample_list[:3]:
+        ann = bytearray()
+        nals = _iter_len4_nals(sample)
+        if nals:
+            for nal in nals:
+                nt = nal[0] & 0x1F
+                if nt == 5 and not first_idr:
+                    first_idr = nal
+                if nt not in (6, 9):
+                    ann.extend(b"\x00\x00\x00\x01" + nal)
+        elif b"\x00\x00\x01" in sample:
+            # Annex-B start codes
+            parts = re.split(rb"\x00{2,3}\x01", sample)
+            for part in parts:
+                if not part:
+                    continue
+                nt = part[0] & 0x1F
+                if nt == 5 and not first_idr:
+                    first_idr = part
+                if nt not in (6, 9):
+                    ann.extend(b"\x00\x00\x00\x01" + part)
+        if ann:
+            frame_blobs.append(bytes(ann))
+    return first_idr, frame_blobs
+
+
+def _probe_h264_pipe(
+    sps: bytes,
+    pps: bytes,
+    annexb_blob: bytes,
+    frames: int = 1,
     cancel_check: Callable[[], bool] | None = None,
-    limit: int = 10,
+) -> tuple[bool, str]:
+    blob = b"\x00\x00\x00\x01" + sps + b"\x00\x00\x00\x01" + pps + annexb_blob
+    r = _run_ffmpeg(
+        ["ffmpeg", "-v", "error", "-xerror", "-f", "h264", "-i", "pipe:0", "-frames:v", str(frames), "-f", "null", "-"],
+        timeout=10,
+        cancel_check=cancel_check,
+        input_bytes=blob,
+    )
+    err = r.stderr.strip()
+    return (r.returncode == 0 and not err), err
+
+
+def _solve_h264_avcc_from_samples(
+    raw_samples: list[bytes],
+    sei_opts: dict[str, str],
+    filename_hint: str,
+    cancel_check: Callable[[], bool] | None = None,
 ) -> list[tuple[bytes, int, int, bool]]:
-    """x264 SEI 또는 파일명/표준 블루레이 크롭 프리셋 기반으로 avcC/hvcC 박스를 합성한다."""
-    if not shutil.which("ffmpeg"):
+    """순수 파이썬 H.264 RBSP 합성 + 1프레임 파이프 디코드로 정확한 avcC와 해상도를 고속 탐색한다."""
+    idr_nal, frame_blobs = _extract_h264_samples_for_probe(b"", raw_samples)
+    if not idr_nal or not frame_blobs:
         return []
-    _check_cancel(cancel_check)
+    f0 = frame_blobs[0]
+    f01 = b"".join(frame_blobs[:2]) if len(frame_blobs) >= 2 else f0
+
+    hdr_cands = _solve_h264_idr_slice_params(idr_nal, sei_opts)
+    try:
+        refs = max(1, min(16, int(sei_opts.get("ref", "4")))) if sei_opts else 4
+    except ValueError:
+        refs = 4
+    wp = 1 if sei_opts.get("weightp", "2") != "0" else 0
+    wbp = 2 if sei_opts.get("bframes", "3") != "0" else 0
+
+    if sei_opts:
+        cab = 1 if sei_opts.get("cabac", "1") != "0" else 0
+        t8 = 1 if sei_opts.get("8x8dct", "1") != "0" else 0
+        prof = 100 if t8 else (77 if cab else 66)
+        prof_modes = [(prof, t8, cab)]
+        if t8:
+            prof_modes.append((100, 0, cab))
+    else:
+        prof_modes = [(100, 1, 1), (100, 0, 1), (77, 0, 1), (66, 0, 0)]
+
+    res_hints = _guess_resolutions_from_filename(filename_hint)
+    w_init = res_hints[0][0]
+    h_probe = 1600 if w_init >= 3840 else (800 if w_init >= 1920 else (534 if w_init == 1280 else res_hints[0][1]))
+
+    priority_qps = [0, -3, -5, -6, -4, -2, -8, -7, -1, 2, 4, 1, 3, 6, -10, -12, -9, 5, 8, -14, -16, -11, -13, -15, 7, 9, 10, 12]
+    all_qps = priority_qps + [q for q in range(-26, 26) if q not in priority_qps]
+
+    matched: tuple[tuple[int, int, int, int, int], tuple[int, int, int], int, int] | None = None
+    tested: set[tuple[tuple[int, int, int, int, int], tuple[int, int, int], int, int]] = set()
+    width_hints: list[tuple[int, int, tuple[int, int, int, int, int], tuple[int, int, int], int]] = []
+
+    def _try_one(hdr: tuple[int, int, int, int, int], mode: tuple[int, int, int], iq: int, w: int, h: int) -> tuple[bool, str]:
+        fn_m4, pt, pm, bf, db = hdr
+        prof, t8, cab = mode
+        sp, pp = _build_h264_sps_pps(w, h, prof, fn_m4, pt, pm, iq, refs, cab, t8, db, wp, wbp, bf)
+        ok, err = _probe_h264_pipe(sp, pp, f0, frames=1, cancel_check=cancel_check)
+        if not ok and err:
+            m = _MB_ERR_RE.search(err)
+            if m and m.group(2) == "0":
+                mb_x = int(m.group(1))
+                if mb_x in _H264_WIDTH_BY_MB and _H264_WIDTH_BY_MB[mb_x][0] != w:
+                    cw, ch = _H264_WIDTH_BY_MB[mb_x]
+                    width_hints.append((cw, ch, hdr, mode, iq))
+        return ok, err
+
+    # Tier 1: 상위 헤더/모드/QP 집중 순차 탐색 (대부분 1~5회 내 적중, Scarface 등 MB X 0 폭 힌트 즉시 재검증)
+    tier1_qps = all_qps[:7]
+    for hdr in hdr_cands[:4]:
+        for mode in prof_modes[:2]:
+            for iq in tier1_qps:
+                _check_cancel(cancel_check)
+                key = (hdr, mode, iq, w_init)
+                tested.add(key)
+                ok, _ = _try_one(hdr, mode, iq, w_init, h_probe)
+                if ok:
+                    matched = (hdr, mode, iq, w_init)
+                    break
+                while width_hints:
+                    cw, ch, whdr, wmode, wiq = width_hints.pop(0)
+                    wkey = (whdr, wmode, wiq, cw)
+                    if wkey in tested:
+                        continue
+                    tested.add(wkey)
+                    ok_w, _ = _try_one(whdr, wmode, wiq, cw, ch)
+                    if ok_w:
+                        matched = (whdr, wmode, wiq, cw)
+                        break
+                if matched:
+                    break
+            if matched:
+                break
+        if matched:
+            break
+
+    # Tier 2: 나머지 QP/헤더 조합 병렬 백업 탐색
+    if not matched:
+        batch_args = [
+            (hdr, mode, iq)
+            for hdr in hdr_cands[:6]
+            for mode in prof_modes[:3]
+            for iq in all_qps[:24]
+            if (hdr, mode, iq, w_init) not in tested
+        ]
+        for start in range(0, len(batch_args), 16):
+            _check_cancel(cancel_check)
+            chunk = batch_args[start:start + 16]
+            with ThreadPoolExecutor(max_workers=4) as ex:
+                results = list(ex.map(lambda args: (args, _try_one(args[0], args[1], args[2], w_init, h_probe)), chunk))
+            for args, (ok, _) in results:
+                if ok:
+                    matched = (args[0], args[1], args[2], w_init)
+                    break
+            if not matched:
+                while width_hints:
+                    cw, ch, whdr, wmode, wiq = width_hints.pop(0)
+                    ok_w, _ = _try_one(whdr, wmode, wiq, cw, ch)
+                    if ok_w:
+                        matched = (whdr, wmode, wiq, cw)
+                        break
+            if matched:
+                break
+
+    if not matched:
+        return []
+
+    m_hdr, m_mode, m_iq, mw = matched
+    fn_m4, pt, pm, bf, db = m_hdr
+    prof, t8, cab = m_mode
+    heights = list(_H264_HEIGHTS_BY_WIDTH.get(mw, []))
+    for rw, rh in res_hints:
+        if rw == mw and rh not in heights:
+            heights.append(rh)
+    if h_probe not in heights:
+        heights.append(h_probe)
+
+    two_frame_ok: list[tuple[bytes, int, int, bool]] = []
+    one_frame_ok: list[tuple[bytes, int, int, bool]] = []
+    for ch in heights:
+        _check_cancel(cancel_check)
+        sp, pp = _build_h264_sps_pps(mw, ch, prof, fn_m4, pt, pm, m_iq, refs, cab, t8, db, wp, wbp, bf)
+        avcc_box = _make_avcc_from_sps_pps(sp, pp)
+        if f01 != f0:
+            ok2, _ = _probe_h264_pipe(sp, pp, f01, frames=2, cancel_check=cancel_check)
+            if ok2:
+                two_frame_ok.append((avcc_box, mw, ch, False))
+                continue
+        ok1, _ = _probe_h264_pipe(sp, pp, f0, frames=1, cancel_check=cancel_check)
+        if ok1:
+            one_frame_ok.append((avcc_box, mw, ch, False))
+    return two_frame_ok + one_frame_ok
+
+
+def _parse_x264_sei_opts(probe_bytes: bytes) -> dict[str, str]:
     opts: dict[str, str] = {}
     sei_idx = probe_bytes.find(b"x264 - core ")
     if sei_idx != -1:
@@ -1464,6 +1966,36 @@ def _synthesize_codec_candidates(
                 if "=" in tok:
                     k, v = tok.split("=", 1)
                     opts[k.strip()] = v.strip()
+    return opts
+
+
+def _synthesize_codec_candidates(
+    probe_bytes: bytes,
+    is_hevc: bool,
+    filename_hint: str,
+    tmp_dir: str,
+    cancel_check: Callable[[], bool] | None = None,
+    limit: int = 10,
+    raw_samples: list[bytes] | None = None,
+) -> list[tuple[bytes, int, int, bool]]:
+    """H.264/HEVC 비트스트림 정밀 분석 및 x264 SEI/해상도 프리셋 기반으로 avcC/hvcC 박스를 합성한다."""
+    if not shutil.which("ffmpeg"):
+        return []
+    _check_cancel(cancel_check)
+    opts = _parse_x264_sei_opts(probe_bytes)
+
+    if not is_hevc:
+        samples_for_probe = raw_samples
+        if not samples_for_probe:
+            _, frame_blobs = _extract_h264_samples_for_probe(probe_bytes, None)
+            if frame_blobs:
+                samples_for_probe = frame_blobs
+        if samples_for_probe:
+            fast_cands = _solve_h264_avcc_from_samples(
+                samples_for_probe, opts, filename_hint, cancel_check=cancel_check
+            )
+            if fast_cands:
+                return fast_cands[:limit]
 
     resolutions = _guess_resolutions_from_filename(filename_hint)[:limit]
     candidates: list[tuple[bytes, int, int, bool]] = []
@@ -1508,7 +2040,17 @@ def _synthesize_codec_candidates(
     x264_params = []
     for key in ("cabac", "ref", "bframes", "b_pyramid", "deblock", "8x8dct", "weightp"):
         if key in opts:
-            x264_params.append(f"{key.replace('_', '-')}={opts[key]}")
+            val = opts[key]
+            if key == "deblock" and ":" in val:
+                dparts = val.split(":")
+                if dparts[0] == "0":
+                    x264_params.append("no-deblock=1")
+                elif len(dparts) >= 3:
+                    x264_params.append(f"deblock={dparts[1]},{dparts[2]}")
+                else:
+                    x264_params.append(f"deblock={val.replace(':', ',')}")
+            else:
+                x264_params.append(f"{key.replace('_', '-')}={val}")
     if opts:
         profile_runs = [("high" if opts.get("8x8dct", "1") == "1" else ("main" if opts.get("cabac", "1") == "1" else "baseline"), x264_params)]
     else:
@@ -1723,9 +2265,15 @@ def _recover_mkv_dynamic(
         # Out-of-band CodecPrivate가 누락된 경우 SEI/프리셋 완전 Cluster 단위 미니 MKV 프로브 수행
         if priv is None and codec_kind in ("hevc", "avc"):
             tmp_dir = os.path.dirname(tmp_out) or "/tmp"
-            probe_blob = b"".join((track_kf_samples.get(video_tno, []) + track_samples[video_tno])[:6])
+            mkv_samples = (track_kf_samples.get(video_tno, []) + track_samples[video_tno])[:4]
+            probe_blob = b"".join(mkv_samples)
             cands = _synthesize_codec_candidates(
-                probe_blob, is_hevc=(codec_kind == "hevc"), filename_hint=fname, tmp_dir=tmp_dir, cancel_check=cancel_check
+                probe_blob,
+                is_hevc=(codec_kind == "hevc"),
+                filename_hint=fname,
+                tmp_dir=tmp_dir,
+                cancel_check=cancel_check,
+                raw_samples=mkv_samples,
             )
             rel_kf = max(0, kf_cluster_off - cluster_start)
             mini_end = min(len(scan), rel_kf + 2 * 1024 * 1024)
@@ -1841,19 +2389,42 @@ def _recover_stream_salvage(
                             break
                     pos = idx + 3
 
-            has_container_hint = (
-                detected_raw_fmt is not None
+            has_container_sig = (
+                detected_raw_fmt == "mpegts"
                 or any(sig in head[:256 * 1024] for sig in (b"RIFF", b"FLV", b"\x1a\x45\xdf\xa3", b"\x30\x26\xb2\x75", b"OggS"))
                 or ext in (".avi", ".flv", ".wmv", ".asf", ".mpg", ".mpeg", ".vob", ".ts", ".m2ts")
             )
-            if not has_container_hint:
-                # 대용량 전체 복사 전 앞 4MB만으로 FFmpeg 인식 가능 여부 사전 확인 (비표준/미복구 .tmp 대용량 대기 차단)
+            if not has_container_sig:
+                # 대용량 전체 복사 전 앞 4MB만으로 FFmpeg 인식 가능 여부 사전 확인 (비표준/가짜 Start-code 대용량 대기 차단)
+                rel_off = max(0, start_off - enclen)
                 with open(raw_tail, "wb") as hd:
-                    hd.write(head[:min(len(head), 4 * 1024 * 1024)])
-                pr_chk = _run_ffmpeg(["ffprobe", "-v", "error", "-i", raw_tail], timeout=15, cancel_check=cancel_check)
-                if pr_chk.returncode != 0:
+                    hd.write(head[rel_off:rel_off + 4 * 1024 * 1024])
+                probe_fmts = [detected_raw_fmt, ("hevc" if detected_raw_fmt == "h264" else "h264")] if detected_raw_fmt in ("h264", "hevc") else [None]
+                valid_raw = False
+                last_probe_err = ""
+                for pf in probe_fmts:
+                    pcmd = ["ffprobe", "-v", "error"]
+                    if pf:
+                        pcmd += ["-f", pf]
+                    pcmd += ["-show_streams", "-of", "json", "-i", raw_tail]
+                    pr_chk = _run_ffmpeg(pcmd, timeout=15, cancel_check=cancel_check)
+                    if pr_chk.returncode == 0:
+                        if pf is None:
+                            valid_raw = True
+                            break
+                        try:
+                            p_streams = json.loads(pr_chk.stdout or "{}").get("streams", [])
+                        except Exception:
+                            p_streams = []
+                        if any(int(s.get("width") or 0) > 0 for s in p_streams):
+                            detected_raw_fmt = pf
+                            valid_raw = True
+                            break
+                    if pr_chk.stderr:
+                        last_probe_err = pr_chk.stderr.strip()[:120]
+                if not valid_raw:
                     raise UnrecoverableFormatError(
-                        f"암호화 구간 이후 유효한 컨테이너/비트스트림을 찾을 수 없습니다 ({pr_chk.stderr.strip()[:120]})"
+                        f"암호화 구간 이후 유효한 컨테이너/비트스트림을 찾을 수 없습니다 ({last_probe_err or 'no valid stream'})"
                     )
 
             with open(raw_tail, "wb") as dst:
@@ -2023,13 +2594,25 @@ def recover_and_verify_video(
                 except Exception:
                     # 1. mdat 첫 chunk/오프셋에서 x264 SEI 또는 4B NAL 코덱 판별
                     mdat_off = layout["orig_mdat_off"]
+                    video_probe_samples: list[bytes] = []
                     with open(src_nsm_path, "rb") as mf:
                         mf.seek(mdat_off)
                         mdat_probe = mf.read(min(4 * 1024 * 1024, max(0, orig_size - mdat_off)))
-                        first_chunk_off = layout["v_stco"][0] if layout["v_stco"] else (mdat_off + 8)
-                        mf.seek(first_chunk_off)
-                        s0_sz = layout["stsz_list"][0] if layout["stsz_list"] else 65536
-                        sample0 = mf.read(min(s0_sz, 256 * 1024))
+                        chunk_samples = _get_samples_in_chunks(
+                            layout["v_stsc"], layout["stsz_list"], layout["v_stco"], max_samples=3
+                        )
+                        for _, s_off, s_len in chunk_samples:
+                            if 0 < s_len <= 4 * 1024 * 1024 and s_off + s_len <= orig_size:
+                                mf.seek(s_off)
+                                video_probe_samples.append(mf.read(s_len))
+                        if not video_probe_samples:
+                            first_chunk_off = layout["v_stco"][0] if layout["v_stco"] else (mdat_off + 8)
+                            mf.seek(first_chunk_off)
+                            s0_sz = layout["stsz_list"][0] if layout["stsz_list"] else 65536
+                            s0_bytes = mf.read(min(s0_sz, 512 * 1024))
+                            if s0_bytes:
+                                video_probe_samples.append(s0_bytes)
+                    sample0 = video_probe_samples[0] if video_probe_samples else b""
 
                     det_kind, det_priv, dw, dh = _detect_video_codec_from_nals([sample0], filename_hint=fname)
                     is_hevc = (det_kind == "hevc") or any(k in fname.lower() for k in ("x265", "hevc", "h265"))
@@ -2040,11 +2623,21 @@ def recover_and_verify_video(
                         )]
                     else:
                         cands = _synthesize_codec_candidates(
-                            mdat_probe, is_hevc=is_hevc, filename_hint=fname, tmp_dir=tmp_dir, cancel_check=cancel_check
+                            mdat_probe,
+                            is_hevc=is_hevc,
+                            filename_hint=fname,
+                            tmp_dir=tmp_dir,
+                            cancel_check=cancel_check,
+                            raw_samples=video_probe_samples,
                         )
                         if not cands and is_hevc:
                             cands = _synthesize_codec_candidates(
-                                mdat_probe, is_hevc=False, filename_hint=fname, tmp_dir=tmp_dir, cancel_check=cancel_check
+                                mdat_probe,
+                                is_hevc=False,
+                                filename_hint=fname,
+                                tmp_dir=tmp_dir,
+                                cancel_check=cancel_check,
+                                raw_samples=video_probe_samples,
                             )
 
                     # 2. 대용량 복사 전 1-GOP 미니 MP4(~2MB)로 초고속 검증 후 1회만 전체 복사
