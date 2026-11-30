@@ -17,7 +17,7 @@ class TestServerAndAuth(unittest.TestCase):
     def setUp(self):
         try:
             from fastapi.testclient import TestClient  # noqa: F401
-        except ImportError:
+        except (ImportError, RuntimeError):
             self.skipTest("fastapi/httpx not installed in this runtime")
 
         self.tmp = Path(tempfile.mkdtemp(prefix="nsm_api_test_"))

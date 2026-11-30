@@ -32,23 +32,33 @@ def _run_ffmpeg(
     _check_cancel(cancel_check)
     stdin_pipe = subprocess.PIPE if input_bytes is not None else None
     proc = subprocess.Popen(cmd, stdin=stdin_pipe, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    feed_thread = None
     if input_bytes is not None and proc.stdin is not None:
         import threading
 
+        stdin_stream = proc.stdin
+
         def _feed_stdin() -> None:
             try:
-                proc.stdin.write(input_bytes)
-                proc.stdin.close()
+                stdin_stream.write(input_bytes)
+                stdin_stream.close()
             except OSError:
                 pass
 
-        threading.Thread(target=_feed_stdin, daemon=True).start()
+        feed_thread = threading.Thread(target=_feed_stdin, daemon=True)
+        feed_thread.start()
+
+    def _detach_stdin() -> None:
+        if feed_thread is not None:
+            feed_thread.join(timeout=1.0)
+            proc.stdin = None
 
     deadline = time.monotonic() + timeout
     poll_interval = 0.03
     while proc.poll() is None:
         if cancel_check and cancel_check():
             proc.kill()
+            _detach_stdin()
             try:
                 proc.communicate(timeout=3)
             except Exception:
@@ -56,6 +66,7 @@ def _run_ffmpeg(
             raise JobCancelledError("사용자에 의해 작업이 취소되었습니다.")
         if time.monotonic() > deadline:
             proc.kill()
+            _detach_stdin()
             try:
                 proc.communicate(timeout=3)
             except Exception:
@@ -63,6 +74,7 @@ def _run_ffmpeg(
             raise subprocess.TimeoutExpired(cmd, timeout)
         time.sleep(poll_interval)
         poll_interval = min(0.25, poll_interval * 1.5)
+    _detach_stdin()
     out_b, err_b = proc.communicate()
     return subprocess.CompletedProcess(
         cmd,
