@@ -2103,6 +2103,20 @@ def _synthesize_codec_candidates(
     return candidates
 
 
+def _is_vcl_idr_payload(pay: bytes) -> bool:
+    """4바이트 길이 프리픽스(AVCC/HVCC) 블록에 실제 IDR/IRAP 키프레임 NAL이 포함됐는지 판별한다."""
+    for nal in _iter_len4_nals(pay):
+        if not nal or (nal[0] & 0x80) != 0:
+            continue
+        h264_t = nal[0] & 0x1F
+        hevc_t = (nal[0] >> 1) & 0x3F
+        if h264_t == 5:
+            return True
+        if len(nal) >= 2 and (nal[1] & 0x07) != 0 and hevc_t in (19, 20, 21):
+            return True
+    return False
+
+
 def _recover_mkv_dynamic(
     src_path: str,
     tmp_out: str,
@@ -2157,8 +2171,10 @@ def _recover_mkv_dynamic(
         scan = src.read(min(64 * 1024 * 1024, max(0, cues_off - cluster_start)))
         track_samples: dict[int, list[bytes]] = {}
         track_kf_samples: dict[int, list[bytes]] = {}
+        track_idr_samples: dict[int, list[bytes]] = {}
         track_block_groups: dict[int, bool] = {}
         first_kf_cluster_by_track: dict[int, int] = {}
+        first_idr_cluster_by_track: dict[int, int] = {}
         cluster_ranges: list[tuple[int, int]] = []
         cur_p = 0
         while cur_p + 8 < len(scan):
@@ -2215,9 +2231,20 @@ def _recover_mkv_dynamic(
                                 kf_lst.append(unwrapped)
                             if trk not in first_kf_cluster_by_track:
                                 first_kf_cluster_by_track[trk] = cluster_abs_off
+                            if _is_vcl_idr_payload(unwrapped):
+                                idr_lst = track_idr_samples.setdefault(trk, [])
+                                if len(idr_lst) < 4:
+                                    idr_lst.append(unwrapped)
+                                if trk not in first_idr_cluster_by_track:
+                                    first_idr_cluster_by_track[trk] = cluster_abs_off
                 cp = cd1
             cur_p = el[4]
-            if cur_p > 8 * 1024 * 1024 and all(t in first_kf_cluster_by_track for t in track_samples) and len(track_samples) >= 2:
+            if (
+                cur_p > 8 * 1024 * 1024
+                and all(t in first_kf_cluster_by_track for t in track_samples)
+                and len(track_samples) >= 2
+                and (first_idr_cluster_by_track or cur_p > 16 * 1024 * 1024)
+            ):
                 break
 
         if not track_samples:
@@ -2244,7 +2271,9 @@ def _recover_mkv_dynamic(
             best_codec = _detect_video_codec_from_nals(probe_list, filename_hint=fname)
 
         codec_kind, priv, vid_w, vid_h = best_codec
-        kf_cluster_off = first_kf_cluster_by_track.get(video_tno, cluster_start)
+        kf_cluster_off = first_idr_cluster_by_track.get(
+            video_tno, first_kf_cluster_by_track.get(video_tno, cluster_start)
+        )
 
         ebml = _mkv_elem(
             "1a45dfa3",
@@ -2258,7 +2287,7 @@ def _recover_mkv_dynamic(
         )
         seg_hdr = bytes.fromhex("1853806701ffffffffffffff")
 
-        def build_mkv_header(v_kind: str, v_priv: bytes | None, vw: int, vh: int) -> bytes:
+        def build_mkv_header(v_kind: str, v_priv: bytes | None, vw: int, vh: int, include_aux: bool = True) -> bytes:
             t_buf = bytearray()
             for tno in sorted(track_samples.keys()):
                 if tno == video_tno:
@@ -2268,7 +2297,7 @@ def _recover_mkv_dynamic(
                         vid_elems += _mkv_elem("63a2", v_priv)
                     vid_elems += _mkv_elem("e0", _mkv_uint("b0", vw) + _mkv_uint("ba", vh))
                     t_buf.extend(_mkv_elem("ae", vid_elems))
-                else:
+                elif include_aux:
                     aux = _build_mkv_aux_track_entry(tno, track_samples[tno], track_block_groups.get(tno, False))
                     if aux:
                         t_buf.extend(aux)
@@ -2277,7 +2306,8 @@ def _recover_mkv_dynamic(
         # Out-of-band CodecPrivate가 누락된 경우 SEI/프리셋 완전 Cluster 단위 미니 MKV 프로브 수행
         if priv is None and codec_kind in ("hevc", "avc"):
             tmp_dir = os.path.dirname(tmp_out) or "/tmp"
-            mkv_samples = (track_kf_samples.get(video_tno, []) + track_samples[video_tno])[:4]
+            kf_for_vid = track_idr_samples.get(video_tno) or track_kf_samples.get(video_tno, [])
+            mkv_samples = (kf_for_vid + track_samples[video_tno])[:4]
             probe_blob = b"".join(mkv_samples)
             cands = _synthesize_codec_candidates(
                 probe_blob,
@@ -2312,12 +2342,40 @@ def _recover_mkv_dynamic(
                         priv, vid_w, vid_h = c_priv, cw, ch
                         codec_kind = "hevc" if c_hevc else "avc"
                         break
+
+                # Open-GOP MKV Cluster가 선행 비-키프레임(P/B)으로 시작해 -xerror에 걸릴 경우 단일 IDR Cluster로 정밀 검증
+                if priv is None and kf_for_vid and video_tno < 0x3FFF:
+                    tno_vint = bytes([0x80 | video_tno]) if video_tno < 0x7F else bytes([0x40 | (video_tno >> 8), video_tno & 0xFF])
+                    mini_kf_cluster = _mkv_elem(
+                        "1f43b675",
+                        _mkv_uint("e7", 0) + _mkv_elem("a3", tno_vint + b"\x00\x00\x80" + kf_for_vid[0]),
+                    )
+                    for c_box, cw, ch, c_hevc in cands:
+                        _check_cancel(cancel_check)
+                        c_priv = c_box[8:]
+                        with open(mini_mkv, "wb") as mmf:
+                            mmf.write(build_mkv_header("hevc" if c_hevc else "avc", c_priv, cw, ch, include_aux=False))
+                            mmf.write(mini_kf_cluster)
+                        rp = _run_ffmpeg(
+                            ["ffmpeg", "-v", "error", "-xerror", "-i", mini_mkv, "-map", "0:v:0", "-frames:v", "1", "-f", "null", "-"],
+                            timeout=15,
+                            cancel_check=cancel_check,
+                        )
+                        if rp.returncode == 0 and not rp.stderr.strip():
+                            priv, vid_w, vid_h = c_priv, cw, ch
+                            codec_kind = "hevc" if c_hevc else "avc"
+                            break
             finally:
                 if os.path.exists(mini_mkv):
                     try:
                         os.remove(mini_mkv)
                     except OSError:
                         pass
+
+        if priv is None and codec_kind in ("hevc", "avc"):
+            raise UnrecoverableFormatError(
+                f"MKV 동적 복구 실패: 유효한 코덱 파라미터(CodecPrivate/{codec_kind})를 복원하지 못했습니다 (tracks={len(track_samples)}, v={video_tno})."
+            )
 
         header_bytes = build_mkv_header(codec_kind, priv, vid_w, vid_h)
         raw_mkv = tmp_out + ".raw.mkv"
@@ -2497,13 +2555,14 @@ def verify_video_file(fpath: str, cancel_check: Callable[[], bool] | None = None
         return {"ok": False, "detail": f"Invalid duration={dur} or streams={len(streams)}"}
 
     has_video = any(s.get("codec_type") == "video" for s in streams)
-    pts = [0.0, max(0.0, dur * 0.5), max(0.0, dur - min(5.0, dur * 0.25))]
+    pts = [0.0, max(0.0, dur * 0.5), max(0.0, dur - min(15.0, dur * 0.25))]
     all_ok = True
     warns = []
     for label, ss in zip(["start", "mid", "tail"], pts):
         cmd = ["ffmpeg", "-v", "error"]
         if ss > 0:
-            cmd += ["-ss", f"{ss:.2f}"]
+            # 4K 10-bit HEVC 등 고부하 스트림 테일 시크 타임아웃 방지를 위해 키프레임 기반 고속 시크 사용
+            cmd += ["-noaccurate_seek", "-ss", f"{ss:.2f}"]
         cmd += ["-i", fpath]
         if has_video:
             # 4K 10-bit HEVC 등 NAS 저전력 CPU 타임아웃 방지를 위해 지점당 5프레임 + 대응 오디오만 정밀 디코딩

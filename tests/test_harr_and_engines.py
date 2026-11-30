@@ -582,6 +582,115 @@ class TestHarrAndEngines(unittest.TestCase):
             with self.assertRaises(UnrecoverableFormatError):
                 recover_and_verify_file(str(nsm_fake), str(self.tmp / "spurious.mp4"), parse_harr_footer_file(nsm_fake))
 
+    @unittest.skipUnless(shutil.which("ffmpeg"), "ffmpeg required")
+    def test_mkv_open_gop_idr_selection_and_noaccurate_seek(self):
+        from unittest.mock import patch
+        from app.engines import video_engine as ve
+        from app.harr import UnrecoverableFormatError
+
+        src_mkv = self.tmp / "src_open_gop.mkv"
+        proc = subprocess.run(
+            [
+                "ffmpeg", "-y", "-v", "error",
+                "-f", "lavfi", "-i", "testsrc=size=1280x720:rate=24",
+                "-t", "2.5", "-c:v", "libx264", "-preset", "ultrafast",
+                "-pix_fmt", "yuv420p", "-g", "24", "-bf", "0",
+                "-f", "matroska", str(src_mkv),
+            ],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        raw = src_mkv.read_bytes()
+        c0_off = raw.find(b"\x1F\x43\xB6\x75")
+        self.assertGreater(c0_off, 0)
+
+        # Extract genuine IDR and non-IDR P-frame payloads from generated clusters
+        idr_pay = p_pay = None
+        tail_clusters = b""
+        cur = c0_off
+        while cur + 8 < len(raw):
+            el = ve._parse_ebml_elem(raw, cur, len(raw))
+            if not el or el[0] != 0x1F43B675:
+                break
+            if tail_clusters == b"" and p_pay is not None and idr_pay is not None:
+                tail_clusters = raw[cur:]
+            cp = el[3]
+            while cp + 4 < el[4]:
+                cel = ve._parse_ebml_elem(raw, cp, el[4])
+                if not cel:
+                    break
+                if cel[0] in (0xA3, 0xA0):
+                    blk = None
+                    if cel[0] == 0xA3:
+                        blk = (cel[3], cel[4])
+                    else:
+                        gp = cel[3]
+                        while gp + 2 < cel[4]:
+                            ge = ve._parse_ebml_elem(raw, gp, cel[4])
+                            if not ge:
+                                break
+                            if ge[0] == 0xA1:
+                                blk = (ge[3], ge[4])
+                                break
+                            gp = ge[4]
+                    if blk:
+                        trk, tw = ve._read_vint(raw, blk[0])
+                        if trk == 1 and blk[0] + tw + 3 <= blk[1]:
+                            pay = ve._unwrap_mkv_first_frame(raw[blk[0] + tw + 3:blk[1]], raw[blk[0] + tw + 2])
+                            if ve._is_vcl_idr_payload(pay):
+                                if idr_pay is None:
+                                    idr_pay = pay
+                            elif p_pay is None:
+                                p_pay = pay
+                cp = cel[4]
+            cur = el[4]
+
+        self.assertIsNotNone(idr_pay)
+        self.assertIsNotNone(p_pay)
+        self.assertTrue(ve._is_vcl_idr_payload(idr_pay))
+        self.assertFalse(ve._is_vcl_idr_payload(p_pay))
+
+        # Construct open-GOP Cluster 0 starting with unreferenced P-frame BlockGroup before IDR SimpleBlock
+        pre_bg = ve._mkv_elem(
+            "a0",
+            ve._mkv_elem("a1", b"\x81\x00\x00\x00" + p_pay) + ve._mkv_elem("fb", b"\xd6"),
+        )
+        idr_sb = ve._mkv_elem("a3", b"\x81\x00\x2a\x80" + idr_pay)
+        open_gop_c0 = ve._mkv_elem("1f43b675", ve._mkv_uint("e7", 0) + pre_bg + idr_sb)
+
+        enc_len = 4096
+        nsm_open = self.tmp / "OpenGop.720p.BluRay.x264.nsm"
+        nsm_open.write_bytes(make_harr_nsm((b"\x00" * enc_len) + open_gop_c0 + tail_clusters, "mkv", enc_len=enc_len))
+        out_open = self.tmp / "out_open_gop.mkv"
+
+        real_run_ffmpeg = ve._run_ffmpeg
+        seen_cmds: list[list[str]] = []
+
+        def spy_run_ffmpeg(cmd, *args, **kwargs):
+            seen_cmds.append(list(cmd))
+            return real_run_ffmpeg(cmd, *args, **kwargs)
+
+        with patch.object(ve, "_run_ffmpeg", side_effect=spy_run_ffmpeg):
+            method, info = recover_and_verify_file(str(nsm_open), str(out_open), parse_harr_footer_file(nsm_open))
+
+        self.assertTrue(info["ok"], info)
+        self.assertIn("mkv_dynamic_remux", method)
+
+        seek_cmds = [c for c in seen_cmds if "-ss" in c and str(out_open) in c]
+        self.assertGreaterEqual(len(seek_cmds), 2, seen_cmds)
+        for cmd in seek_cmds:
+            ss_idx = cmd.index("-ss")
+            self.assertGreater(ss_idx, 0)
+            self.assertEqual(cmd[ss_idx - 1], "-noaccurate_seek", cmd)
+
+        # Unrecoverable MKV (no IDR / unsynthesizable CodecPrivate) must fail fast with UnrecoverableFormatError
+        bad_pay = b"\x00\x00\x00\x08\x41\x9a\x22\x33\x44\x55\x66\x77"
+        bad_c0 = ve._mkv_elem("1f43b675", ve._mkv_uint("e7", 0) + ve._mkv_elem("a3", b"\x81\x00\x00\x00" + bad_pay))
+        nsm_bad = self.tmp / "BadMkv.1080p.x264.nsm"
+        nsm_bad.write_bytes(make_harr_nsm((b"\x00" * enc_len) + bad_c0, "mkv", enc_len=enc_len))
+        with self.assertRaises(UnrecoverableFormatError):
+            recover_and_verify_file(str(nsm_bad), str(self.tmp / "bad.mkv"), parse_harr_footer_file(nsm_bad))
+
 
 if __name__ == "__main__":
     unittest.main()
