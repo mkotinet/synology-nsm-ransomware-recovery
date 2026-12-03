@@ -184,6 +184,7 @@ def _parse_flac_frame_header(buf: bytes, off: int, allow_bps0: bool = False) -> 
     v0 = buf[pos]
     if (v0 & 0x80) == 0:
         extra = 0
+        frame_num = v0
     else:
         ones = 0
         mask = 0x80
@@ -193,11 +194,14 @@ def _parse_flac_frame_header(buf: bytes, off: int, allow_bps0: bool = False) -> 
         if not (2 <= ones <= 7):
             return None
         extra = ones - 1
+        frame_num = v0 & ((1 << (7 - ones)) - 1)
     if pos + 1 + extra > n:
         return None
     for k in range(1, 1 + extra):
-        if (buf[pos + k] & 0xC0) != 0x80:
+        ck = buf[pos + k]
+        if (ck & 0xC0) != 0x80:
             return None
+        frame_num = (frame_num << 6) | (ck & 0x3F)
     pos += 1 + extra
 
     if bs_code == 1:
@@ -247,16 +251,25 @@ def _parse_flac_frame_header(buf: bytes, off: int, allow_bps0: bool = False) -> 
         "channels": channels,
         "bits_per_sample": bps,
         "hdr_len": pos + 1 - off,
+        "var_bs": bool(b1 & 0x01),
+        "frame_num": frame_num,
     }
 
 
-def _build_flac_streaminfo_header(block_size: int, sample_rate: int, channels: int, bits_per_sample: int) -> bytes:
+def _build_flac_streaminfo_header(
+    block_size: int,
+    sample_rate: int,
+    channels: int,
+    bits_per_sample: int,
+    total_samples: int = 0,
+) -> bytes:
     """Construct 42-byte 'fLaC' + last-metadata STREAMINFO block."""
     bs = max(16, min(65535, int(block_size)))
     packed = (
         ((int(sample_rate) & 0xFFFFF) << 44)
         | (((int(channels) - 1) & 0x7) << 41)
         | (((int(bits_per_sample) - 1) & 0x1F) << 36)
+        | (int(max(0, total_samples)) & 0xFFFFFFFFF)
     )
     si = struct.pack(">HH", bs, bs) + b"\x00\x00\x00\x00\x00\x00" + struct.pack(">Q", packed) + (b"\x00" * 16)
     return b"fLaC\x80\x00\x00\x22" + si
@@ -339,6 +352,47 @@ def _recover_flac(
 
         if sync_abs == -1:
             raise UnrecoverableFormatError("유효한 FLAC 프레임 동기화(CRC-8)를 암호화 구간 이후에서 찾을 수 없습니다.")
+
+        if synth_hdr:
+            # Estimate exact total_samples from the final FLAC frame at tail so duration > 0 cleanly
+            total_samples = 0
+            tail_rd = min(131072, max(0, orig_size - sync_abs))
+            if tail_rd >= 16:
+                src.seek(orig_size - tail_rd)
+                tail_buf = src.read(tail_rd)
+                rpos = len(tail_buf) - 6
+                last_info = None
+                while rpos >= 0:
+                    j = tail_buf.rfind(b"\xff", 0, rpos + 1)
+                    if j == -1:
+                        break
+                    if j + 6 <= len(tail_buf) and (tail_buf[j + 1] & 0xFE) == 0xF8:
+                        cand = _parse_flac_frame_header(tail_buf, j, allow_bps0=True)
+                        if (
+                            cand
+                            and cand["sample_rate"] == info["sample_rate"]
+                            and cand["channels"] == info["channels"]
+                            and cand["bits_per_sample"] == info["bits_per_sample"]
+                            and cand["var_bs"] == info["var_bs"]
+                            and cand["frame_num"] >= info["frame_num"]
+                        ):
+                            last_info = cand
+                            break
+                    rpos = j - 1
+                if last_info:
+                    if info["var_bs"]:
+                        total_samples = (last_info["frame_num"] - info["frame_num"]) + last_info["block_size"]
+                    else:
+                        total_samples = (last_info["frame_num"] - info["frame_num"] + 1) * info["block_size"]
+            if total_samples <= 0:
+                total_samples = max(info["block_size"], info["sample_rate"])
+            synth_hdr = _build_flac_streaminfo_header(
+                info["block_size"],
+                info["sample_rate"],
+                info["channels"],
+                info["bits_per_sample"],
+                total_samples=total_samples,
+            )
 
         raw_flac = out_path + ".raw.flac"
         try:

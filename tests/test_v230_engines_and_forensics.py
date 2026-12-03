@@ -286,11 +286,11 @@ class TestV230ForensicsAndEngines(unittest.TestCase):
             check=True,
         )
         raw_fs = fs_mp4.read_bytes()
-        # Find second 'trak' (audio trak) and encrypt everything up to 16 bytes before it!
+        # Find second 'trak' (audio trak) and encrypt right before its 8B box header so vide trak is wiped while soun trak survives
         t1 = raw_fs.find(b"trak")
         t2 = raw_fs.find(b"trak", t1 + 4)
         self.assertGreater(t2, t1)
-        enc_cut = max(4096, t2 - 4)
+        enc_cut = t2 - 4
         fs_nsm = self.tmp / "e2e_audio_only_640.nsm"
         fs_nsm.write_bytes(make_harr_nsm(raw_fs, "mp4", enc_len=enc_cut))
         out_fs = self.tmp / "e2e_fs_out.mp4"
