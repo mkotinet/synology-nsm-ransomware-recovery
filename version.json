@@ -1,25 +1,25 @@
 {
-  "version": "2.2.0",
-  "build": "20261130-01",
-  "released_at": "2026-11-30 12:00 KST",
+  "version": "2.3.0",
+  "build": "20261203-01",
+  "released_at": "2026-12-03 18:30 KST",
   "name": "NSM 랜섬웨어 자동 복구 허브 (NSM Recovery Hub)",
-  "title": "NSM Recovery Hub v2.2.0 — MKV·MP4·CCTV 초정밀 포렌식 + WinZip AES·ZIP64·단독JPG·PDF ObjStm 대규모 업그레이드",
-  "releaseNotes": "야간 실전 대용량 작업에서 확인된 4B HVCC HEVC MKV·BlockGroup(0xA0)·다중 오디오(DTS/TrueHD/EAC3)·>4MB Faststart MP4(1-GOP 미니프로브)·CCTV Annex-B·ZIP64/WinZip AES(method=99)·단독 EXIF JPEG·PDF /ObjStm·즉시 취소 폴링 및 20,000건 스캔/상세 필터 UX를 전수 반영했습니다.",
+  "title": "NSM Recovery Hub v2.3.0 — AVI·WMV·MKV·MP4 차세대 포렌식 + 한글(.hwp→.hwpx)·자막·FLAC 무손실 복구 엔진",
+  "releaseNotes": "DS1019+ 전수 포렌식에서 도출된 미복구 영상(AVI/WMV/MKV Header Stripping·MP4 ===SEP=== & 오디오 보수 카빙·VOB), 한글(.hwp→표준 .hwpx 승격), 자막/텍스트(.smi CP949/.srt/.ass/.txt), 무손실 FLAC(CRC-8 STREAMINFO)·대용량 ID3 MP3·사촌 JPEG·PDF PNG Predictor·42B 빈 스텁 & HARR v0x17 오탐 차단 및 50,000건 마운트 가드 스캔을 적용했습니다.",
   "features": [
     {
       "icon": "🎬",
-      "title": "MKV 4B HVCC·BlockGroup·다중 코덱 + MP4 32MB·1-GOP 미니프로브 & CCTV Annex-B",
-      "desc": "4B 길이 프리픽스 HEVC/H.264 NAL 파싱, BlockGroup(0xA0) 키프레임, DTS/TrueHD/PGS/ASS 트랙, Faststart 32MB 탐색 및 선두 1-GOP(2MB) 고속 프로브로 대용량 영상 복원율을 획기적으로 끌어올렸습니다."
+      "title": "AVI·WMV·MKV Header Stripping·MP4 ===SEP=== 및 오디오 보수 트랙 카빙",
+      "desc": "Xvid/DivX/AC-3 AVI RIFF 재조립, WMV ASF 패킷 동기화, MKV 0x00/AC-3 Header Stripping + AAC 프로브 + 다중 키프레임 스캔, MP4 ===SEP=== 테일러·형제 tail moov·오디오 보수 카빙을 지원합니다."
     },
     {
-      "icon": "📦",
-      "title": "ZIP64·WinZip AES(99) 원본 보존 + 단독 EXIF JPG & PDF /ObjStm 복원",
-      "desc": "WinZip AES·스파스 제로홀 스킵·ZIP64 EOCD·전진 PK0304 스캔을 구현하고, 형제 파일 없는 대용량 EXIF JPEG 카빙과 PDF 1.5+ 압축 객체 스트림(/ObjStm) 해제를 추가했습니다."
+      "icon": "📝",
+      "title": "한글(.hwp→.hwpx 승격)·자막(.smi/.srt/.ass)·PDF 스캔 및 무손실 FLAC 복구",
+      "desc": "HWP v5 OLE2 Section/PrvText를 표준 .hwpx(OWPML)로 승격 복원하고, CP949 .smi/<SAMI> 래핑, CRC-8 검증 기반 24bit/96kHz FLAC STREAMINFO 합성, 16MB MP3, 사촌 폴더 JPEG 이식 및 PDF JPEG/PNG Predictor를 지원합니다."
     },
     {
-      "icon": "⚡",
-      "title": "즉시 작업 취소·완료 항목 스킵·스캔 20,000건 & 상세 상태 필터 UX",
-      "desc": "FFmpeg/네트워크 즉시 취소(Popen 폴링), 이미 삭제·복구된 항목 스킵, GDrive 실크기 조회 재시도, 스레드별 독립 HTTP 세션, 스캔 상한 선택 및 모달 상태 필터(전체/성공/실패/불가)를 제공합니다."
+      "icon": "🛡️",
+      "title": "HARR 42B 스텁·v0x17 전구간 암호 차단 & rclone 마운트 경계 스캔 가드(50,000건)",
+      "desc": "rclone_cache·PlexMediaServer·rclone FUSE 마운트 경계(st_dev)를 안전하게 건너뛰고, HARR v0x17(<1MB) 엔트로피 판별과 42B 빈 파일 스텁을 정확히 분류합니다."
     }
   ]
 }

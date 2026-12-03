@@ -11,6 +11,8 @@ from app.engines.audio_engine import recover_and_verify_audio
 from app.engines.archive_engine import recover_and_verify_archive
 from app.engines.image_engine import recover_and_verify_image, find_synology_eadir_thumb
 from app.engines.pdf_engine import recover_and_verify_pdf
+from app.engines.hwp_engine import recover_and_verify_hwp_or_ole
+from app.engines.text_engine import recover_and_verify_text
 
 
 def recover_and_verify_file(
@@ -57,6 +59,14 @@ def recover_and_verify_file(
             )
         elif cat in ("archive", "office"):
             method, verify = recover_and_verify_archive(
+                src_nsm_path, tmp_out, orig_size, enc_len, ext, cancel_check=cancel_check,
+            )
+        elif cat == "hwp":
+            method, verify = recover_and_verify_hwp_or_ole(
+                src_nsm_path, tmp_out, orig_size, enc_len, ext, cancel_check=cancel_check,
+            )
+        elif cat in ("subtitle", "text"):
+            method, verify = recover_and_verify_text(
                 src_nsm_path, tmp_out, orig_size, enc_len, ext, cancel_check=cancel_check,
             )
         elif cat == "image":

@@ -48,16 +48,16 @@ NSM 랜섬웨어는 전체 파일을 암호화하지 않고 선두 4KB~256KB 헤
 
 ---
 
-## 3. NSM Recovery Hub v2.2.0 웹 애플리케이션 (Synology NAS + Google Drive 통합)
+## 3. NSM Recovery Hub v2.3.0 웹 애플리케이션 (Synology NAS + Google Drive 통합)
 
-제미나이 카본(Gemini Carbon) 포렌식 분석·전수 감사 및 대용량 실전 강화판(`v2.2.0`) 결과를 반영해 Synology DS1019+ Portainer(Stack ID `54`), 공인 HTTPS 서브도메인 및 단민 앱 포털(`apps.danminlove.com`)에 배포했습니다.
+제미나이 카본(Gemini Carbon) 포렌식 분석 및 미복구 포맷 전수 확장(`v2.3.0`) 결과를 반영해 Synology DS1019+ Portainer(Stack ID `54`), 공인 HTTPS 서브도메인 및 단민 앱 포털(`apps.danminlove.com`)에 배포했습니다.
 
 * **라이브 접속 URL**: **`https://recover.danminlove.com`** (Let's Encrypt 공식 SSL / HTTP/2 / TLSv1.3)
 * **지원 대상**:
-  1. **Synology DS1019+ NAS (`/volume1`, `/volume2`)**: 비동기 대용량 스캔(독립 스캔 워커, 최대 20,000건) → HARR 푸터 + `@eaDir` 대소문자 무시 자동 판별 → 5대 엔진 복구·검증(H.264 순수 바이너리 SPS/PPS 솔버, Open-GOP MKV `mini_kf_cluster` 검증, `-noaccurate_seek` 4K HDR 검증, `ZIP64/WinZip AES`, 단독 EXIF JPEG, PDF `/ObjStm`, 16GB+ O(1) 스트리밍, 4GB+ `co64`) → 기존 정상 파일 보호 및 원본 폴더 O(1) 원자적 승격(`uid=1026:gid=100`) → 상대 경로 보존 격리/삭제 선택.
-  2. **Google Drive (`plex001@danminlove.com`)**: 개인 드라이브(`gdrive_personal`) 및 공유드라이브(`단민이공유방`, `0ACXZlocPxUjoUk9PVA`) 통합 스캔 → 벌크 폴더 프리페치 + HTTP `Range` 128B HARR 푸터 피크 + 형제 헤더 캐시(API 쿼터 95% 절감) → 1.2 TPS 스로틀링·65초 서킷브레이커 → 스레드 독립 HTTP 세션·실크기 재조회·동일 MD5 중복 업로드 방지 및 안전 휴지통 정리.
-* **5대 포맷별 복구 엔진 (`app/engines/`)**: 동영상(`video_engine.py`), 오디오(`audio_engine.py`), 오피스/압축(`archive_engine.py`), 사진/`@eaDir`(`image_engine.py`), PDF(`pdf_engine.py`).
-* **운영 UX & 보안**: `mvkotinet` Auth Gate, Strict CSP(인라인 JS 0건), KST 감사 로그, 즉시 `Popen` 취소, 재기동 좀비 작업·이미 복구/삭제된 항목 스킵, 100건 페이지네이션·검색·결과 모달 상태 필터, CSV 내보내기(`export.csv`) 및 실패 항목 원클릭 재시도(`retry-failed`), PWA v2.2.0 (`manifest.json`, `sw.js`).
+  1. **Synology DS1019+ NAS (`/volume1`, `/volume2`)**: 비동기 대용량 스캔(독립 스캔 워커, 최대 50,000건, `rclone_cache`/FUSE `st_dev` 마운트 경계 가드) → HARR v1/v0x17/42B 스텁 + `@eaDir` 대소문자 무시 자동 판별 → 9대 엔진 복구·검증(MP4 `===SEP===`/오디오 보수 카빙, AVI RIFF/VOL/AC-3, WMV ASF 패킷 동기화, MKV Header Stripping/`A_AAC` 프로브/다중 HEVC 스캔, VOB `0x000001BA`, HWP v5 → 표준 `.hwpx` 승격, CP949 `.smi`/`.srt`/`.ass`/`.txt`, FLAC `CRC-8` `STREAMINFO`·16MB MP3·사촌 JPEG·PDF PNG Predictor/JPEG 구출) → 원본 폴더 O(1) 원자적 승격(`uid=1026:gid=100`) → 상대 경로 보존 격리/삭제 선택.
+  2. **Google Drive (`plex001@danminlove.com`)**: 개인 드라이브(`gdrive_personal`) 및 공유드라이브(`단민이공유방`, `0ACXZlocPxUjoUk9PVA`) 통합 스캔 → 벌크 폴더 프리페치 + HTTP `Range` 128B HARR 푸터 피크 + 형제 헤더 캐시(API 쿼터 95% 절감) → 1.2 TPS 스로틀링·65초 서킷브레이커 → 스레드 독립 HTTP 세션·실크기 재조회·동일 MD5 중복 업로드 방지 및 `.hwpx` 승격 업로드 지원.
+* **9대 포맷별 복구 엔진 (`app/engines/`)**: 동영상(`video_engine.py`, `avi_engine.py`, `wmv_engine.py`), 오디오(`audio_engine.py`), 오피스/압축(`archive_engine.py`), 한글/OLE2(`hwp_engine.py`), 자막/텍스트(`text_engine.py`), 사진/`@eaDir`(`image_engine.py`), PDF(`pdf_engine.py`).
+* **운영 UX & 보안**: `mvkotinet` Auth Gate, Strict CSP(인라인 JS 0건), KST 감사 로그, 즉시 `Popen` 취소, 재기동 좀비 작업·이미 복구/삭제된 항목 스킵, 100건 페이지네이션·한글/자막/텍스트 카테고리 필터·결과 모달 상태 필터, CSV 내보내기(`export.csv`) 및 실패 항목 원클릭 재시도(`retry-failed`), PWA v2.3.0 (`manifest.json`, `sw.js`).
 
 ---
 
@@ -67,21 +67,21 @@ NSM 랜섬웨어는 전체 파일을 암호화하지 않고 선두 4KB~256KB 헤
 synology-nsm-ransomware-recovery/
 ├── README.md                           # 프로젝트 소개, 웹앱 배포 및 실행 가이드
 ├── 제미나이_카본_분석_및_조치방안.md     # 제미나이 카본 NSM 위협 분석 및 3단계 조치방안
-├── 기술레포트.md                         # 포렌식 분석, 4대 비디오 복구 및 v2.2.0 강화판 보고서
-├── 트러블슈팅.md                         # 엔진·파이프 데드락·Open-GOP MKV 등 16대 난제 해결 노트
+├── 기술레포트.md                         # 포렌식 분석, 4대 비디오 복구 및 v2.3.0 강화판 보고서
+├── 트러블슈팅.md                         # 엔진·파이프 데드락·Header Stripping·HWP5 등 21대 난제 해결 노트
 ├── 제작히스토리.md                       # 전체 작업 타임라인 및 마일스톤 기록
 ├── docker-compose.yml                  # Synology DS1019+ Portainer 배포 스택 정의
 ├── requirements.txt                    # Python FastAPI / Pillow / pypdf 의존성
-├── version.json                        # 앱 버전(2.2.0) 및 릴리즈 메타데이터
+├── version.json                        # 앱 버전(2.3.0) 및 릴리즈 메타데이터
 ├── app/
 │   ├── main.py                         # FastAPI 서버, Auth Gate, CSP/PWA 헤더 및 REST API
 │   ├── worker.py                       # 백그라운드 NAS/Google Drive 스캔·복구·승격 워커
 │   ├── gdrive_client.py                # Google Drive API(벌크 캐싱, Range 피크, MD5 중복 방지)
 │   ├── harr.py                         # HARR 푸터 바이너리 파서 및 포맷 분류기
 │   ├── auth.py / db.py / config.py     # 관리자 인증(scrypt/PBKDF2), SQLite 영속성, KST 설정
-│   └── engines/                        # 5대 카본 복구 엔진 (video/audio/archive/image/pdf)
+│   └── engines/                        # 9대 카본 복구 엔진 (video/avi/wmv/audio/archive/hwp/text/image/pdf)
 ├── public/                             # Vanilla ES JS PWA 프론트엔드 (index.html, app.js, sw.js 등)
-├── tests/                              # 24개 단위/통합 테스트 스위트 (Linux/FFmpeg 7.1.5 24/24 통과)
+├── tests/                              # 39개 자동화 단위/통합 테스트 스위트 (FFmpeg·7z·HWP·자막 포함)
 ├── src/
 │   ├── recover_video_all.py            # 1단계 4대 비디오 복구 엔진 CLI 스크립트
 │   └── verify_video_suite.py           # ffprobe 및 3지점 ffmpeg 디코딩 자동 검증 CLI 도구

@@ -282,6 +282,8 @@ def _shift_stco_box(trak_buf: bytes, delta: int) -> bytes:
 
 def _parse_trak_timing_and_stco(trak_buf: bytes) -> dict:
     ts = dur = 0
+    handler = b""
+    has_stsd = False
     offs: list[int] = []
     stsc: list[tuple[int, int, int]] = []
     stsz: list[int] = []
@@ -289,45 +291,80 @@ def _parse_trak_timing_and_stco(trak_buf: bytes) -> dict:
     stss: list[int] = []
 
     def walk(start: int, end: int):
-        nonlocal ts, dur
+        nonlocal ts, dur, handler, has_stsd
         for btp, p, h, b_end in _iter_mp4_boxes(trak_buf, start, end):
             if btp in (b"trak", b"mdia", b"minf", b"stbl"):
                 walk(h, b_end)
+            elif btp == b"hdlr" and b_end - h >= 12:
+                handler = trak_buf[h + 8:h + 12]
+            elif btp == b"stsd":
+                has_stsd = True
             elif btp == b"mdhd":
                 ver = trak_buf[h]
-                if ver == 0:
+                if ver == 0 and b_end - h >= 20:
                     ts, dur = struct.unpack(">II", trak_buf[h + 12:h + 20])
-                else:
+                elif b_end - h >= 32:
                     ts = struct.unpack(">I", trak_buf[h + 20:h + 24])[0]
                     dur = struct.unpack(">Q", trak_buf[h + 24:h + 32])[0]
-            elif btp == b"stts":
+            elif btp == b"stts" and b_end - h >= 8:
                 cnt = struct.unpack(">I", trak_buf[h + 4:h + 8])[0]
-                stts.extend(struct.unpack(">II", trak_buf[h + 8 + i * 8:h + 16 + i * 8]) for i in range(cnt))
-            elif btp == b"stss":
+                if h + 8 + cnt * 8 <= b_end:
+                    stts.extend(struct.unpack(">II", trak_buf[h + 8 + i * 8:h + 16 + i * 8]) for i in range(cnt))
+            elif btp == b"stss" and b_end - h >= 8:
                 cnt = struct.unpack(">I", trak_buf[h + 4:h + 8])[0]
-                stss.extend(struct.unpack(f">{cnt}I", trak_buf[h + 8:h + 8 + 4 * cnt]))
-            elif btp == b"stsc":
+                if h + 8 + 4 * cnt <= b_end:
+                    stss.extend(struct.unpack(f">{cnt}I", trak_buf[h + 8:h + 8 + 4 * cnt]))
+            elif btp == b"stsc" and b_end - h >= 8:
                 cnt = struct.unpack(">I", trak_buf[h + 4:h + 8])[0]
-                stsc.extend(struct.unpack(">III", trak_buf[h + 8 + i * 12:h + 20 + i * 12]) for i in range(cnt))
-            elif btp == b"stsz":
+                if h + 8 + cnt * 12 <= b_end:
+                    stsc.extend(struct.unpack(">III", trak_buf[h + 8 + i * 12:h + 20 + i * 12]) for i in range(cnt))
+            elif btp == b"stsz" and b_end - h >= 12:
                 fixed_sz, cnt = struct.unpack(">II", trak_buf[h + 4:h + 12])
-                if fixed_sz == 0:
+                if fixed_sz == 0 and h + 12 + 4 * cnt <= b_end:
                     stsz.extend(struct.unpack(f">{cnt}I", trak_buf[h + 12:h + 12 + 4 * cnt]))
-                else:
+                elif fixed_sz > 0:
                     stsz.extend([fixed_sz] * cnt)
-            elif btp == b"stco":
+            elif btp == b"stco" and b_end - h >= 8:
                 cnt = struct.unpack(">I", trak_buf[h + 4:h + 8])[0]
-                offs.extend(struct.unpack(f">{cnt}I", trak_buf[h + 8:h + 8 + 4 * cnt]))
-            elif btp == b"co64":
+                if h + 8 + 4 * cnt <= b_end:
+                    offs.extend(struct.unpack(f">{cnt}I", trak_buf[h + 8:h + 8 + 4 * cnt]))
+            elif btp == b"co64" and b_end - h >= 8:
                 cnt = struct.unpack(">I", trak_buf[h + 4:h + 8])[0]
-                offs.extend(struct.unpack(f">{cnt}Q", trak_buf[h + 8:h + 8 + 8 * cnt]))
+                if h + 8 + 8 * cnt <= b_end:
+                    offs.extend(struct.unpack(f">{cnt}Q", trak_buf[h + 8:h + 8 + 8 * cnt]))
 
     walk(0, len(trak_buf))
-    return {"ts": ts, "dur": dur, "stco": offs, "stsc": stsc, "stsz": stsz, "stts": stts, "stss": stss}
+    return {
+        "handler": handler,
+        "has_stsd": has_stsd,
+        "ts": ts,
+        "dur": dur,
+        "stco": offs,
+        "stsc": stsc,
+        "stsz": stsz,
+        "stts": stts,
+        "stss": stss,
+    }
+
+
+def _is_valid_moov_box(moov_buf: bytes) -> bool:
+    """Validate that a candidate moov box parses cleanly into mvhd + at least one trak."""
+    if len(moov_buf) < 24 or moov_buf[4:8] != b"moov":
+        return False
+    has_mvhd = False
+    has_trak = False
+    end_pos = 0
+    for btp, _, _, b_end in _iter_mp4_boxes(moov_buf, 8, len(moov_buf)):
+        if btp == b"mvhd":
+            has_mvhd = True
+        elif btp == b"trak":
+            has_trak = True
+        end_pos = b_end
+    return has_mvhd and has_trak and end_pos == len(moov_buf)
 
 
 def _find_tail_moov(f, osize: int, enclen: int):
-    read_sz = min(32 * 1024 * 1024, max(0, osize - enclen))
+    read_sz = min(64 * 1024 * 1024, max(0, osize - enclen))
     if read_sz < 16:
         raise ValueError("File too small for tail moov search")
     f.seek(osize - read_sz)
@@ -339,11 +376,14 @@ def _find_tail_moov(f, osize: int, enclen: int):
             raise ValueError("Tail moov box not found")
         mp = idx - 4
         bsz = struct.unpack(">I", tb[mp:mp + 4])[0]
-        if mp + bsz == len(tb) or (
-            mp + bsz + 8 <= len(tb) and tb[mp + bsz + 4:mp + bsz + 8] in (b"free", b"skip", b"wide", b"uuid")
-        ):
-            moov_off = osize - read_sz + mp
-            return moov_off, tb[mp:mp + bsz], tb[mp:]
+        if 24 <= bsz <= len(tb) - mp:
+            cand_moov = tb[mp:mp + bsz]
+            at_eof_or_std_box = (mp + bsz == len(tb)) or (
+                mp + bsz + 8 <= len(tb) and tb[mp + bsz + 4:mp + bsz + 8] in (b"free", b"skip", b"wide", b"uuid", b"meta", b"udta")
+            )
+            if at_eof_or_std_box or _is_valid_moov_box(cand_moov):
+                moov_off = osize - read_sz + mp
+                return moov_off, cand_moov, tb[mp:]
         search_end = idx
 
 
@@ -410,21 +450,25 @@ def _recover_tail_moov(
 ) -> str:
     with open(src_path, "rb") as src:
         moov_off, moov, _ = _find_tail_moov(src, osize, enclen)
+        tail_end = moov_off + len(moov)
         traks = []
         for btp, p, _, b_end in _iter_mp4_boxes(moov, 8, len(moov)):
             if btp == b"trak":
                 traks.append(_parse_trak_timing_and_stco(moov[p:b_end]))
         if not traks:
             raise ValueError("No tracks inside tail moov")
-        v_tr = next((t for t in traks if t["stss"]), traks[0])
+        v_tr = next(
+            (t for t in traks if t.get("handler") == b"vide"),
+            next((t for t in traks if t["stss"]), traks[0]),
+        )
         other_trs = [t for t in traks if t is not v_tr]
 
         all_ch = [c for t in traks for c in t["stco"] if c > 0]
         if not all_ch:
             raise ValueError("Empty stco offsets in tail moov")
         min_off = min(all_ch)
-        if min_off < 24:
-            raise ValueError(f"Unexpected min chunk off {min_off} < 24")
+        if min_off < 16:
+            raise ValueError(f"Unexpected min chunk off {min_off} < 16")
 
         v_corrupt = [x for x in _get_samples_in_chunks(v_tr["stsc"], v_tr["stsz"], v_tr["stco"], max_off=enclen) if x[1] < enclen]
         o_corrupt = []
@@ -438,14 +482,18 @@ def _recover_tail_moov(
         ftyp = _box(b"ftyp", ftyp_payload)
         if len(ftyp) > mdat_start:
             ftyp = _box(b"ftyp", b"isom\x00\x00\x02\x00isommp41")
+        if len(ftyp) > mdat_start:
+            ftyp = _box(b"ftyp", b"isom\x00\x00\x02\x00")
         pad_len = mdat_start - len(ftyp)
         if pad_len == 0:
             pad = b""
         elif pad_len >= 8:
             pad = _box(b"free", b"\x00" * (pad_len - 8))
-        else:
+        elif pad_len > 0:
             ftyp = _box(b"ftyp", ftyp[8:] + b"\x00" * pad_len)
             pad = b""
+        else:
+            raise ValueError(f"mdat_start ({mdat_start}) too small for ftyp box")
         mdat_hdr = struct.pack(">I4sQ", 1, b"mdat", mdat_total) if mdat_hdr_sz == 16 else struct.pack(">I4s", mdat_total, b"mdat")
         prefix = ftyp + pad + mdat_hdr
         if len(prefix) != min_off:
@@ -481,7 +529,7 @@ def _recover_tail_moov(
                     dst.write(b"\x00" * (enclen - resume_off))
                     resume_off = enclen
                 src.seek(resume_off)
-                _copy_range(src, dst, osize - resume_off)
+                _copy_range(src, dst, tail_end - resume_off, cancel_check=cancel_check)
             return mode
 
         # Multi-sample encrypted header -> trim cleanly past enclen at first clean keyframe
@@ -509,10 +557,10 @@ def _recover_tail_moov(
                 if enclen > min_off:
                     dst.write(b"\x00" * (enclen - min_off))
                     src.seek(enclen)
-                    _copy_range(src, dst, osize - enclen, cancel_check=cancel_check)
+                    _copy_range(src, dst, tail_end - enclen, cancel_check=cancel_check)
                 else:
                     src.seek(min_off)
-                    _copy_range(src, dst, osize - min_off, cancel_check=cancel_check)
+                    _copy_range(src, dst, tail_end - min_off, cancel_check=cancel_check)
 
             if first_clean_kf is not None:
                 ss_t = first_clean_kf[2] + 0.015
@@ -694,7 +742,6 @@ def extract_avcc_from_mp4_head(head_bytes: bytes) -> tuple[bytes, int, int] | No
     if bsz < 15 or idx - 4 + bsz > len(head_bytes):
         return None
     avcc_box = head_bytes[idx - 4:idx - 4 + bsz]
-    # Parse SPS inside avcC payload (offset 8+6=14 in avcC box)
     sps_cnt = avcc_box[8 + 5] & 0x1F
     if sps_cnt < 1 or len(avcc_box) < 16:
         return None
@@ -709,10 +756,34 @@ def extract_avcc_from_mp4_head(head_bytes: bytes) -> tuple[bytes, int, int] | No
     return avcc_box, w, h
 
 
-def find_sibling_avcc(src_path: str, sibling_bytes: bytes | None = None) -> tuple[bytes, int, int] | None:
-    """Find intact avcC box from caller-supplied sibling bytes or same directory MP4/MOV siblings."""
+def extract_codec_from_mp4_buf(buf: bytes) -> tuple[bytes, bytes, int, int] | None:
+    """Extract (codec_tag, codec_box, width, height) for avc1/hvc1/av01/vp09 from MP4 header/tail."""
+    avcc = extract_avcc_from_mp4_head(buf)
+    if avcc:
+        return b"avc1", avcc[0], avcc[1], avcc[2]
+
+    for tag, box_name in ((b"hvc1", b"hvcC"), (b"hev1", b"hvcC"), (b"av01", b"av1C"), (b"vp09", b"vpcC")):
+        t_idx = buf.find(tag)
+        if t_idx < 4:
+            continue
+        t_sz = struct.unpack(">I", buf[t_idx - 4:t_idx])[0]
+        if t_sz < 86 or t_idx - 4 + t_sz > len(buf):
+            continue
+        entry = buf[t_idx - 4:t_idx - 4 + t_sz]
+        # VisualSampleEntry: width at +32, height at +34
+        w, h = struct.unpack(">HH", entry[32:36])
+        c_idx = entry.find(box_name, 78)
+        if c_idx >= 4:
+            c_sz = struct.unpack(">I", entry[c_idx - 4:c_idx])[0]
+            if 12 <= c_sz <= len(entry) - (c_idx - 4) and 16 <= w <= 8192 and 16 <= h <= 8192:
+                return tag, entry[c_idx - 4:c_idx - 4 + c_sz], w, h
+    return None
+
+
+def find_sibling_codec_config(src_path: str, sibling_bytes: bytes | None = None) -> tuple[bytes, bytes, int, int] | None:
+    """Find intact video codec config (avcC/hvcC/av1C/vpcC) from caller bytes or same-dir MP4/MOV (head + tail)."""
     if sibling_bytes:
-        parsed = extract_avcc_from_mp4_head(sibling_bytes)
+        parsed = extract_codec_from_mp4_buf(sibling_bytes)
         if parsed:
             return parsed
 
@@ -721,88 +792,397 @@ def find_sibling_avcc(src_path: str, sibling_bytes: bytes | None = None) -> tupl
         return None
     try:
         for entry in sorted(parent.iterdir()):
-            if entry.is_file() and entry.suffix.lower() in (".mp4", ".mov", ".m4v") and entry.stat().st_size > 2048:
+            if entry.is_file() and entry.suffix.lower() in (".mp4", ".mov", ".m4v"):
+                fsz = entry.stat().st_size
+                if fsz <= 2048:
+                    continue
                 with open(entry, "rb") as f:
-                    head = f.read(min(2 * 1024 * 1024, entry.stat().st_size))
-                parsed = extract_avcc_from_mp4_head(head)
-                if parsed:
-                    return parsed
+                    head = f.read(min(4 * 1024 * 1024, fsz))
+                    parsed = extract_codec_from_mp4_buf(head)
+                    if parsed:
+                        return parsed
+                    if fsz > 4 * 1024 * 1024:
+                        tail_rd = min(16 * 1024 * 1024, fsz)
+                        f.seek(fsz - tail_rd)
+                        tail = f.read(tail_rd)
+                        parsed_t = extract_codec_from_mp4_buf(tail)
+                        if parsed_t:
+                            return parsed_t
     except Exception:
         pass
     return None
 
 
-def _extract_faststart_layout(src_path: str, osize: int, enclen: int) -> dict:
-    """Faststart MP4의 암호화 구간 이후(최대 32MB)에서 트랙 테이블과 mdat 오프셋을 추출한다."""
+def find_sibling_avcc(src_path: str, sibling_bytes: bytes | None = None) -> tuple[bytes, int, int] | None:
+    """Find intact avcC box from caller-supplied sibling bytes or same directory MP4/MOV siblings (head + tail)."""
+    res = find_sibling_codec_config(src_path, sibling_bytes=sibling_bytes)
+    if res and res[0] == b"avc1":
+        return res[1], res[2], res[3]
+    return None
+
+
+def _carve_video_samples_complement_of_audio(
+    f,
+    mdat_data_start: int,
+    mdat_end: int,
+    enclen: int,
+    audio_traks: list[dict],
+    is_hevc: bool = False,
+    cancel_check: Callable[[], bool] | None = None,
+) -> tuple[list[int], list[tuple[int, int, int]], list[int], list[int], bytes | None, bytes | None, bytes | None]:
+    """Carve exact video sample/chunk tables by subtracting intact audio chunk ranges from mdat."""
+    audio_intervals: list[tuple[int, int]] = []
+    for at in audio_traks:
+        stco_a = at.get("stco") or []
+        stsc_a = at.get("stsc") or []
+        stsz_a = at.get("stsz") or []
+        if not stco_a or not stsc_a or not stsz_a:
+            continue
+        vcc = len(stco_a)
+        s_i = 0
+        for si, (fc, spc, _) in enumerate(stsc_a):
+            nfc = stsc_a[si + 1][0] if si + 1 < len(stsc_a) else (vcc + 1)
+            for c1 in range(fc, min(nfc, vcc + 1)):
+                c_off = stco_a[c1 - 1]
+                c_bytes = 0
+                for _ in range(spc):
+                    if s_i >= len(stsz_a):
+                        break
+                    c_bytes += stsz_a[s_i]
+                    s_i += 1
+                if c_bytes > 0:
+                    audio_intervals.append((c_off, c_off + c_bytes))
+
+    audio_intervals.sort()
+    merged_audio: list[tuple[int, int]] = []
+    for s, e in audio_intervals:
+        if merged_audio and s <= merged_audio[-1][1]:
+            merged_audio[-1] = (merged_audio[-1][0], max(merged_audio[-1][1], e))
+        else:
+            merged_audio.append((s, e))
+
+    video_runs: list[tuple[int, int]] = []
+    cur_pos = max(mdat_data_start, enclen)
+    for a_s, a_e in merged_audio:
+        if a_s > cur_pos and cur_pos < mdat_end:
+            video_runs.append((cur_pos, min(a_s, mdat_end)))
+        cur_pos = max(cur_pos, a_e)
+    if cur_pos < mdat_end:
+        video_runs.append((cur_pos, mdat_end))
+
+    v_stco: list[int] = []
+    v_stsc: list[tuple[int, int, int]] = []
+    v_stsz: list[int] = []
+    v_stss: list[int] = []
+    inband_vps = inband_sps = inband_pps = None
+
+    for run_idx, (r_start, r_end) in enumerate(video_runs):
+        if run_idx % 64 == 0:
+            _check_cancel(cancel_check)
+        r_len = r_end - r_start
+        if r_len < 5:
+            continue
+        f.seek(r_start)
+        run_buf = f.read(r_len) if r_len <= 16 * 1024 * 1024 else b""
+        if not run_buf:
+            # Streaming fallback for huge single-run video
+            pos = r_start
+            chunk_samples: list[tuple[int, int, bool]] = []
+            samp_start = pos
+            has_vcl = is_idr = False
+            while pos + 5 <= r_end:
+                f.seek(pos)
+                hdr5 = f.read(5)
+                if len(hdr5) < 5:
+                    break
+                nl = struct.unpack(">I", hdr5[:4])[0]
+                if nl <= 0 or pos + 4 + nl > r_end:
+                    break
+                b0 = hdr5[4]
+                if (b0 & 0x80) == 0:
+                    if is_hevc:
+                        nt = (b0 >> 1) & 0x3F
+                        if nt == 35 and has_vcl:
+                            chunk_samples.append((samp_start, pos - samp_start, is_idr))
+                            samp_start, has_vcl, is_idr = pos, False, False
+                        elif nt in (32, 33, 34) and nl <= 4096:
+                            if has_vcl:
+                                chunk_samples.append((samp_start, pos - samp_start, is_idr))
+                                samp_start, has_vcl, is_idr = pos, False, False
+                            f.seek(pos + 4)
+                            nb = f.read(nl)
+                            if nt == 32 and inband_vps is None:
+                                inband_vps = nb
+                            elif nt == 33 and inband_sps is None:
+                                inband_sps = nb
+                            elif nt == 34 and inband_pps is None:
+                                inband_pps = nb
+                        elif 0 <= nt <= 31:
+                            f.seek(pos + 4)
+                            n_head = f.read(min(nl, 4))
+                            new_pic = len(n_head) >= 3 and (n_head[2] & 0x80) != 0
+                            if has_vcl and new_pic:
+                                chunk_samples.append((samp_start, pos - samp_start, is_idr))
+                                samp_start, has_vcl, is_idr = pos, False, False
+                            has_vcl = True
+                            if 16 <= nt <= 21:
+                                is_idr = True
+                    else:
+                        nt = b0 & 0x1F
+                        if nt == 9 and has_vcl:
+                            chunk_samples.append((samp_start, pos - samp_start, is_idr))
+                            samp_start, has_vcl, is_idr = pos, False, False
+                        elif nt in (7, 8) and nl <= 4096:
+                            if has_vcl:
+                                chunk_samples.append((samp_start, pos - samp_start, is_idr))
+                                samp_start, has_vcl, is_idr = pos, False, False
+                            f.seek(pos + 4)
+                            nb = f.read(nl)
+                            if nt == 7 and inband_sps is None:
+                                inband_sps = nb
+                            elif nt == 8 and inband_pps is None:
+                                inband_pps = nb
+                        elif 1 <= nt <= 5:
+                            f.seek(pos + 4)
+                            n_head = f.read(min(nl, 3))
+                            new_pic = len(n_head) >= 2 and (n_head[1] & 0x80) != 0
+                            if has_vcl and new_pic:
+                                chunk_samples.append((samp_start, pos - samp_start, is_idr))
+                                samp_start, has_vcl, is_idr = pos, False, False
+                            has_vcl = True
+                            if nt == 5:
+                                is_idr = True
+                pos += 4 + nl
+            if has_vcl and pos > samp_start:
+                chunk_samples.append((samp_start, pos - samp_start, is_idr))
+        else:
+            pos = 0
+            chunk_samples = []
+            samp_start = 0
+            has_vcl = is_idr = False
+            n_run = len(run_buf)
+            while pos + 5 <= n_run:
+                nl = struct.unpack(">I", run_buf[pos:pos + 4])[0]
+                if nl <= 0 or pos + 4 + nl > n_run:
+                    break
+                b0 = run_buf[pos + 4]
+                if (b0 & 0x80) == 0:
+                    if is_hevc:
+                        nt = (b0 >> 1) & 0x3F
+                        if nt == 35 and has_vcl:
+                            chunk_samples.append((r_start + samp_start, pos - samp_start, is_idr))
+                            samp_start, has_vcl, is_idr = pos, False, False
+                        elif nt in (32, 33, 34) and nl <= 4096:
+                            if has_vcl:
+                                chunk_samples.append((r_start + samp_start, pos - samp_start, is_idr))
+                                samp_start, has_vcl, is_idr = pos, False, False
+                            nb = run_buf[pos + 4:pos + 4 + nl]
+                            if nt == 32 and inband_vps is None:
+                                inband_vps = nb
+                            elif nt == 33 and inband_sps is None:
+                                inband_sps = nb
+                            elif nt == 34 and inband_pps is None:
+                                inband_pps = nb
+                        elif 0 <= nt <= 31:
+                            new_pic = nl >= 3 and (run_buf[pos + 6] & 0x80) != 0
+                            if has_vcl and new_pic:
+                                chunk_samples.append((r_start + samp_start, pos - samp_start, is_idr))
+                                samp_start, has_vcl, is_idr = pos, False, False
+                            has_vcl = True
+                            if 16 <= nt <= 21:
+                                is_idr = True
+                    else:
+                        nt = b0 & 0x1F
+                        if nt == 9 and has_vcl:
+                            chunk_samples.append((r_start + samp_start, pos - samp_start, is_idr))
+                            samp_start, has_vcl, is_idr = pos, False, False
+                        elif nt in (7, 8) and nl <= 4096:
+                            if has_vcl:
+                                chunk_samples.append((r_start + samp_start, pos - samp_start, is_idr))
+                                samp_start, has_vcl, is_idr = pos, False, False
+                            nb = run_buf[pos + 4:pos + 4 + nl]
+                            if nt == 7 and inband_sps is None:
+                                inband_sps = nb
+                            elif nt == 8 and inband_pps is None:
+                                inband_pps = nb
+                        elif 1 <= nt <= 5:
+                            new_pic = nl >= 2 and (run_buf[pos + 5] & 0x80) != 0
+                            if has_vcl and new_pic:
+                                chunk_samples.append((r_start + samp_start, pos - samp_start, is_idr))
+                                samp_start, has_vcl, is_idr = pos, False, False
+                            has_vcl = True
+                            if nt == 5:
+                                is_idr = True
+                pos += 4 + nl
+            if has_vcl and pos > samp_start:
+                chunk_samples.append((r_start + samp_start, pos - samp_start, is_idr))
+
+        if chunk_samples:
+            v_stco.append(chunk_samples[0][0])
+            c_idx_1 = len(v_stco)
+            if not v_stsc or v_stsc[-1][1] != len(chunk_samples):
+                v_stsc.append((c_idx_1, len(chunk_samples), 1))
+            for _, s_sz, s_idr in chunk_samples:
+                v_stsz.append(s_sz)
+                if s_idr:
+                    v_stss.append(len(v_stsz))
+
+    return v_stco, v_stsc, v_stsz, v_stss, inband_vps, inband_sps, inband_pps
+
+
+def _find_faststart_mdat(hb: bytes, enclen: int, osize: int) -> tuple[int, int, int] | None:
+    """Locate the real mdat box in faststart head buffer, ignoring spurious 'mdat' bytes inside tables."""
+    pos = 0
+    while True:
+        idx = hb.find(b"mdat", pos)
+        if idx == -1:
+            return None
+        if idx >= 4:
+            box_p = idx - 4
+            sz32 = struct.unpack(">I", hb[box_p:box_p + 4])[0]
+            abs_off = enclen + box_p
+            hdr_sz = 8
+            real_sz = sz32
+            if sz32 == 1 and box_p + 16 <= len(hb):
+                real_sz = struct.unpack(">Q", hb[box_p + 8:box_p + 16])[0]
+                hdr_sz = 16
+            elif sz32 == 0:
+                real_sz = osize - abs_off
+            if real_sz >= 64 and abs_off + real_sz <= osize + 64 * 1024 * 1024:
+                return idx, hdr_sz, real_sz
+        pos = idx + 4
+
+
+def _extract_faststart_layout(src_path: str, osize: int, enclen: int, cancel_check: Callable[[], bool] | None = None) -> dict:
+    """Faststart MP4의 암호화 구간 이후(최대 32MB)에서 트랙 경계를 정확히 분리해 테이블과 mdat 오프셋을 추출한다."""
     with open(src_path, "rb") as f:
         f.seek(enclen)
         head_rd = min(32 * 1024 * 1024, max(0, osize - enclen))
         hb = f.read(head_rd)
 
-    mdat_idx = hb.find(b"mdat")
-    if mdat_idx < 4:
-        raise ValueError("mdat not found in faststart head (32MB)")
-    orig_mdat_off = enclen + mdat_idx - 4
+        mdat_info = _find_faststart_mdat(hb, enclen, osize)
+        if not mdat_info:
+            raise ValueError("mdat not found in faststart head (32MB)")
+        mdat_idx, mdat_hdr_sz, mdat_box_sz = mdat_info
+        orig_mdat_off = enclen + mdat_idx - 4
+        mdat_data_start = orig_mdat_off + mdat_hdr_sz
+        mdat_end = min(osize, orig_mdat_off + mdat_box_sz)
 
-    ctts_pos = hb.find(b"ctts", 0, mdat_idx)
-    ctts_box = b""
-    if ctts_pos >= 4:
-        ctts_p = ctts_pos - 4
-        ctts_sz = struct.unpack(">I", hb[ctts_p:ctts_p + 4])[0]
-        if ctts_p + ctts_sz <= mdat_idx:
-            ctts_box = hb[ctts_p:ctts_p + ctts_sz]
+        # Parse ONLY complete intact top-level trak boxes before mdat (prevent audio-to-video table cross-contamination!)
+        intact_traks: list[tuple[int, int, bytes, dict]] = []
+        scan_p = 0
+        while scan_p < mdat_idx:
+            t_idx = hb.find(b"trak", scan_p, mdat_idx)
+            if t_idx < 4:
+                break
+            tp = t_idx - 4
+            tsz = struct.unpack(">I", hb[tp:tp + 4])[0]
+            if tsz >= 64 and tp + tsz <= mdat_idx:
+                t_raw = hb[tp:tp + tsz]
+                t_info = _parse_trak_timing_and_stco(t_raw)
+                if t_info["stco"] and t_info["stsz"]:
+                    intact_traks.append((tp, tp + tsz, t_raw, t_info))
+                    scan_p = tp + tsz
+                    continue
+            scan_p = t_idx + 4
 
-    stsc_pos = hb.find(b"stsc", 0, mdat_idx)
-    if stsc_pos < 4:
-        raise ValueError("stsc not found before mdat")
-    stsc_p = stsc_pos - 4
-    stsc_sz = struct.unpack(">I", hb[stsc_p:stsc_p + 4])[0]
-    stsc_box = hb[stsc_p:stsc_p + stsc_sz]
-    stsc_cnt = struct.unpack(">I", hb[stsc_p + 12:stsc_p + 16])[0]
-    stsc_entries = [struct.unpack(">III", hb[stsc_p + 16 + k * 12:stsc_p + 28 + k * 12]) for k in range(stsc_cnt)]
+        first_trak_p = intact_traks[0][0] if intact_traks else mdat_idx
+        pre_hb = hb[:first_trak_p]
 
-    stsz_pos = hb.find(b"stsz", 0, mdat_idx)
-    if stsz_pos < 4:
-        raise ValueError("stsz not found before mdat")
-    stsz_p = stsz_pos - 4
-    stsz_sz = struct.unpack(">I", hb[stsz_p:stsz_p + 4])[0]
-    stsz_box = hb[stsz_p:stsz_p + stsz_sz]
-    fixed_sz, vsamp = struct.unpack(">II", hb[stsz_p + 12:stsz_p + 20])
-    if fixed_sz > 0:
-        stsz_list = [fixed_sz] * vsamp
-    else:
-        stsz_list = list(struct.unpack(f">{vsamp}I", hb[stsz_p + 20:stsz_p + 20 + 4 * vsamp]))
+        vide_trak = next((x for x in intact_traks if x[3].get("handler") == b"vide"), None)
+        audio_traks = [x for x in intact_traks if x is not vide_trak and x[3].get("handler") != b"subt"]
 
-    stco_pos = hb.find(b"stco", 0, mdat_idx)
-    is_co64 = False
-    if stco_pos < 4:
-        stco_pos = hb.find(b"co64", 0, mdat_idx)
-        is_co64 = True
-    if stco_pos < 4:
-        raise ValueError("stco/co64 not found before mdat")
-    stco_p = stco_pos - 4
-    stco_sz = struct.unpack(">I", hb[stco_p:stco_p + 4])[0]
-    vchunks = struct.unpack(">I", hb[stco_p + 12:stco_p + 16])[0]
-    fmt_ch = "Q" if is_co64 else "I"
-    v_stco = list(struct.unpack(f">{vchunks}{fmt_ch}", hb[stco_p + 16:stco_p + 16 + (8 if is_co64 else 4) * vchunks]))
+        trak2_raw = b"".join(x[2] for x in audio_traks)
+        a_sec = 0.0
+        for _, _, _, a_info in audio_traks:
+            if a_info.get("ts"):
+                a_sec = max(a_sec, a_info["dur"] / a_info["ts"])
 
-    trak2_raw = b""
-    a_sec = 0.0
-    trak2_idx = hb.find(b"trak", stco_p + stco_sz, mdat_idx)
-    if trak2_idx >= 4:
-        trak2_p = trak2_idx - 4
-        trak2_sz = struct.unpack(">I", hb[trak2_p:trak2_p + 4])[0]
-        if trak2_p + trak2_sz <= mdat_idx and trak2_sz >= 8:
-            trak2_raw = hb[trak2_p:trak2_p + trak2_sz]
-            a_info = _parse_trak_timing_and_stco(trak2_raw)
-            a_sec = (a_info["dur"] / a_info["ts"]) if a_info.get("ts") else 0.0
+        ctts_box = b""
+        ctts_src = vide_trak[2] if vide_trak else pre_hb
+        ctts_pos = ctts_src.find(b"ctts")
+        if ctts_pos >= 4:
+            ctts_p = ctts_pos - 4
+            ctts_sz = struct.unpack(">I", ctts_src[ctts_p:ctts_p + 4])[0]
+            if 16 <= ctts_sz <= len(ctts_src) - ctts_p:
+                ctts_box = ctts_src[ctts_p:ctts_p + ctts_sz]
+
+        carved_kfs: list[int] = []
+        carved_sps: bytes | None = None
+        carved_pps: bytes | None = None
+        carved_vps: bytes | None = None
+
+        if vide_trak and vide_trak[3]["stsc"] and vide_trak[3]["stsz"] and vide_trak[3]["stco"]:
+            vt = vide_trak[3]
+            v_stco = vt["stco"]
+            stsc_entries = vt["stsc"]
+            stsz_list = vt["stsz"]
+            vsamp = len(stsz_list)
+            is_co64 = any(o > 0xFFFFFFFF for o in v_stco)
+            stsc_box = _make_stsc(stsc_entries)
+            stsz_box = _make_stsz(stsz_list)
+            carved_kfs = vt["stss"]
+        else:
+            # Check if pre_hb (Track 1 partial survival before Track 2) has consistent stsc+stsz+stco
+            use_pre = False
+            stsc_pos = pre_hb.find(b"stsc")
+            stsz_pos = pre_hb.find(b"stsz")
+            stco_pos = pre_hb.find(b"stco")
+            is_co64 = False
+            if stco_pos < 4:
+                stco_pos = pre_hb.find(b"co64")
+                is_co64 = True
+            if stsc_pos >= 4 and stsz_pos >= 4 and stco_pos >= 4:
+                try:
+                    stsc_p = stsc_pos - 4
+                    stsc_sz = struct.unpack(">I", pre_hb[stsc_p:stsc_p + 4])[0]
+                    stsc_cnt = struct.unpack(">I", pre_hb[stsc_p + 12:stsc_p + 16])[0]
+                    stsz_p = stsz_pos - 4
+                    stsz_sz = struct.unpack(">I", pre_hb[stsz_p:stsz_p + 4])[0]
+                    fixed_sz, vsamp = struct.unpack(">II", pre_hb[stsz_p + 12:stsz_p + 20])
+                    stco_p = stco_pos - 4
+                    vchunks = struct.unpack(">I", pre_hb[stco_p + 12:stco_p + 16])[0]
+                    if (
+                        stsc_p + stsc_sz <= len(pre_hb)
+                        and stsz_p + stsz_sz <= len(pre_hb)
+                        and stco_p + 16 + (8 if is_co64 else 4) * vchunks <= len(pre_hb)
+                        and vsamp > 0 and vchunks > 0 and stsc_cnt > 0
+                    ):
+                        stsc_entries = [struct.unpack(">III", pre_hb[stsc_p + 16 + k * 12:stsc_p + 28 + k * 12]) for k in range(stsc_cnt)]
+                        stsz_list = [fixed_sz] * vsamp if fixed_sz > 0 else list(struct.unpack(f">{vsamp}I", pre_hb[stsz_p + 20:stsz_p + 20 + 4 * vsamp]))
+                        fmt_ch = "Q" if is_co64 else "I"
+                        v_stco = list(struct.unpack(f">{vchunks}{fmt_ch}", pre_hb[stco_p + 16:stco_p + 16 + (8 if is_co64 else 4) * vchunks]))
+                        # Verify stsc+stco matches vsamp
+                        if stsc_entries[0][0] == 1 and v_stco[0] >= orig_mdat_off:
+                            stsc_box = pre_hb[stsc_p:stsc_p + stsc_sz]
+                            stsz_box = pre_hb[stsz_p:stsz_p + stsz_sz]
+                            use_pre = True
+                except Exception:
+                    use_pre = False
+
+            if not use_pre:
+                fname_low = Path(src_path).name.lower()
+                guess_hevc = any(k in fname_low for k in ("x265", "hevc", "h265"))
+                v_stco, stsc_entries, stsz_list, carved_kfs, carved_vps, carved_sps, carved_pps = _carve_video_samples_complement_of_audio(
+                    f, mdat_data_start, mdat_end, enclen, [x[3] for x in audio_traks], is_hevc=guess_hevc, cancel_check=cancel_check
+                )
+                if not stsz_list or not v_stco:
+                    raise ValueError("Faststart video tables missing and mdat complement carving found 0 samples")
+                vsamp = len(stsz_list)
+                is_co64 = any(o > 0xFFFFFFFF for o in v_stco)
+                stsc_box = _make_stsc(stsc_entries)
+                stsz_box = _make_stsz(stsz_list)
 
     v_ts, v_delta = 15360, 512
     fps_est = (vsamp / a_sec) if a_sec > 0 else 30.0
-    if abs(fps_est - 24.0) < 0.6:
+    if abs(fps_est - 23.976) < 0.2:
+        v_ts, v_delta = 24000, 1001
+    elif abs(fps_est - 24.0) < 0.6:
         v_ts, v_delta = 24000, 1000
     elif abs(fps_est - 25.0) < 0.5:
         v_ts, v_delta = 12800, 512
+    elif abs(fps_est - 29.97) < 0.2:
+        v_ts, v_delta = 30000, 1001
     elif abs(fps_est - 60.0) < 0.5:
         v_ts, v_delta = 30720, 512
 
@@ -820,6 +1200,10 @@ def _extract_faststart_layout(src_path: str, osize: int, enclen: int) -> dict:
         "a_sec": a_sec if a_sec > 0 else (vsamp / 30.0),
         "v_ts": v_ts,
         "v_delta": v_delta,
+        "carved_kfs": carved_kfs,
+        "carved_vps": carved_vps,
+        "carved_sps": carved_sps,
+        "carved_pps": carved_pps,
     }
 
 
@@ -923,9 +1307,10 @@ def _recover_faststart_with_avcc(
     is_hevc: bool = False,
     cancel_check: Callable[[], bool] | None = None,
     layout: dict | None = None,
+    codec_tag: bytes | None = None,
 ) -> str:
     if layout is None:
-        layout = _extract_faststart_layout(src_path, osize, enclen)
+        layout = _extract_faststart_layout(src_path, osize, enclen, cancel_check=cancel_check)
     orig_mdat_off = layout["orig_mdat_off"]
     ctts_box = layout["ctts_box"]
     stsc_box = layout["stsc_box"]
@@ -942,11 +1327,12 @@ def _recover_faststart_with_avcc(
     dur_v = vsamp * v_delta
     mvhd_ts = 1000
     dur_m = int(round(max(dur_v / v_ts, a_sec) * mvhd_ts))
-    stsd_box = _make_stsd_hvc1(width, height, avcc_box) if is_hevc else _make_stsd_avc1(width, height, avcc_box)
+    tag = codec_tag or (b"hvc1" if is_hevc else b"avc1")
+    stsd_box = _make_stsd_video(tag, width, height, avcc_box)
     brand = b"isom\x00\x00\x02\x00isomiso2hvc1mp41" if is_hevc else b"isom\x00\x00\x02\x00isomiso2avc1mp41"
 
     with open(src_path, "rb") as f:
-        kfs = _scan_keyframes_in_mdat(f, stsc_entries, stsz_list, v_stco, is_hevc=is_hevc)
+        kfs = layout.get("carved_kfs") or _scan_keyframes_in_mdat(f, stsc_entries, stsz_list, v_stco, is_hevc=is_hevc)
         if not kfs:
             kfs = [1]
 
@@ -1460,7 +1846,236 @@ def _unwrap_mkv_first_frame(payload: bytes, flags: int) -> bytes:
     return payload[pos:]
 
 
-def _build_mkv_aux_track_entry(tno: int, unwrapped_samples: list[bytes], had_block_group: bool) -> bytes | None:
+def _mkv_header_strip_encoding(stripped_bytes: bytes) -> bytes:
+    """Build MKV ContentEncodings(0x6D80) element for Header Stripping Compression (algo=3)."""
+    return _mkv_elem(
+        "6d80",
+        _mkv_elem(
+            "6240",
+            _mkv_elem("5034", _mkv_uint("4254", 3) + _mkv_elem("4255", stripped_bytes)),
+        ),
+    )
+
+
+def _match_ac3_or_eac3_frame(frame: bytes) -> dict | None:
+    """Verify whether `frame` starting with 0x0B77 matches an exact AC-3 or E-AC-3 frame boundary."""
+    if len(frame) < 7 or frame[:2] != b"\x0b\x77":
+        return None
+    bsid = frame[5] >> 3
+    if bsid <= 10:
+        from app.engines.avi_engine import _parse_ac3_frame_header
+        info = _parse_ac3_frame_header(frame)
+        if not info:
+            return None
+        fscod = (frame[4] >> 6) & 0x03
+        frmsizecod = frame[4] & 0x3F
+        kbps = (info["avg_bytes_per_sec"] * 8) // 1000
+        if fscod == 0:  # 48kHz
+            fb = 4 * kbps
+        elif fscod == 2:  # 32kHz
+            fb = 6 * kbps
+        else:  # 44.1kHz (fscod == 1)
+            fb = 2 * ((kbps * 96000) // 44100 + (frmsizecod & 1))
+        if len(frame) == fb or (fb > 0 and len(frame) % fb == 0):
+            return {"codec_id": "A_AC3", "sample_rate": info["sample_rate"], "channels": info["channels"]}
+        return None
+    if 10 < bsid <= 16:
+        frmsiz = ((frame[2] & 0x07) << 8) | frame[3]
+        fb = (frmsiz + 1) * 2
+        fscod = (frame[4] >> 6) & 3
+        if fscod < 3 and fb >= 8 and (len(frame) == fb or len(frame) % fb == 0):
+            sr = (48000, 44100, 32000)[fscod]
+            acmod = (frame[4] >> 1) & 7
+            lfe = frame[4] & 1
+            ch_map = (2, 1, 2, 3, 3, 4, 4, 5)
+            chans = ch_map[acmod] + lfe
+            return {"codec_id": "A_EAC3", "sample_rate": sr, "channels": chans}
+    return None
+
+
+def _detect_mkv_header_stripping(samples: list[bytes], is_video: bool) -> bytes | None:
+    """Detect MKV ContentCompAlgo=3 stripped leading bytes from block payloads."""
+    non_empty = [bytes(s) for s in samples if s][:4]
+    if not non_empty:
+        return None
+
+    if is_video:
+        if any(
+            _iter_len4_nals(s) or s[:4] == b"\x00\x00\x00\x01" or s[:3] == b"\x00\x00\x01"
+            for s in non_empty[:2]
+        ):
+            return None
+        for prefix in (b"\x00", b"\x00\x00"):
+            matched = 0
+            for s in non_empty:
+                nals = _iter_len4_nals(prefix + s)
+                if nals and all((n[0] & 0x80) == 0 for n in nals):
+                    matched += 1
+            if matched == len(non_empty):
+                return prefix
+        return None
+
+    first = non_empty[0]
+    head16 = first[:16]
+    if (
+        b"\x0b\x77" in head16
+        or any(sig in head16 for sig in (b"\x7f\xfe\x80\x01", b"\x64\x58\x20\x25", b"\x1f\xff\xe8\x00", b"\xf8\x72\x6f\xba"))
+        or (len(first) >= 2 and first[0] == 0x78 and first[1] in (0x9C, 0xDA, 0x01))
+        or first[:2] == b"PG"
+        or (len(first) >= 4 and first[0] == 0xFF and (first[1] & 0xE6) in (0xE2, 0xFA, 0xF2, 0xE3))
+    ):
+        return None
+
+    ac3_matches = sum(1 for s in non_empty if _match_ac3_or_eac3_frame(b"\x0b\x77" + s) is not None)
+    if ac3_matches >= min(2, len(non_empty)) and ac3_matches == len(non_empty):
+        return b"\x0b\x77"
+    return None
+
+
+def _parse_aac_asc_info(cfg: bytes) -> tuple[int, int]:
+    """Extract (sample_rate, channels) from 2+ byte AAC AudioSpecificConfig."""
+    if len(cfg) < 2:
+        return 48000, 2
+    srate_idx = ((cfg[0] & 0x07) << 1) | (cfg[1] >> 7)
+    sr_table = (96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350)
+    sr = sr_table[srate_idx] if 0 <= srate_idx < len(sr_table) else 48000
+    ch = (cfg[1] >> 3) & 0x0F
+    return sr, (ch if 1 <= ch <= 8 else 2)
+
+
+def _probe_mkv_aac_config(
+    tno: int,
+    samples: list[bytes],
+    tmp_dir: str,
+    cancel_check: Callable[[], bool] | None = None,
+) -> bytes:
+    """Probe common AAC AudioSpecificConfig values against mini single-track MKV via ffmpeg."""
+    if not shutil.which("ffmpeg") or not samples or tno >= 0x3FFF:
+        return b"\x11\x90"
+    candidates = [
+        b"\x11\x90",  # 48kHz stereo LC
+        b"\x12\x10",  # 44.1kHz stereo LC
+        b"\x11\xb0",  # 48kHz 5.1 LC
+        b"\x12\x30",  # 44.1kHz 5.1 LC
+        b"\x11\x88",  # 48kHz mono LC
+        b"\x12\x08",  # 44.1kHz mono LC
+        b"\x13\x10",  # 24kHz stereo
+        b"\x13\x90",  # 22.05kHz stereo
+        b"\x2b\x92\x08\x00",  # HE-AAC 24->48kHz stereo
+    ]
+    ebml = _mkv_elem(
+        "1a45dfa3",
+        _mkv_uint("4286", 1) + _mkv_uint("42f7", 1) + _mkv_uint("42f2", 4)
+        + _mkv_uint("42f3", 8) + _mkv_str("4282", "matroska")
+        + _mkv_uint("4287", 4) + _mkv_uint("4285", 2),
+    )
+    info = _mkv_elem("1549a966", _mkv_uint("2ad7b1", 1000000) + _mkv_str("4d80", "libebml") + _mkv_str("5741", "nsm-probe"))
+    seg_hdr = bytes.fromhex("1853806701ffffffffffffff")
+    tno_vint = bytes([0x80 | tno]) if tno < 0x7F else bytes([0x40 | (tno >> 8), tno & 0xFF])
+    blocks = b"".join(
+        _mkv_elem("a3", tno_vint + struct.pack(">h", i * 21) + b"\x80" + s)
+        for i, s in enumerate(samples[:6]) if s
+    )
+    if not blocks:
+        return b"\x11\x90"
+    cluster = _mkv_elem("1f43b675", _mkv_uint("e7", 0) + blocks)
+    mini_mkv = os.path.join(tmp_dir, f".aac_probe_{tno}.mkv")
+    try:
+        for cfg in candidates:
+            _check_cancel(cancel_check)
+            sr, ch = _parse_aac_asc_info(cfg)
+            trk = _mkv_elem(
+                "ae",
+                _mkv_uint("d7", tno) + _mkv_uint("73c5", 1000 + tno) + _mkv_uint("83", 2)
+                + _mkv_str("86", "A_AAC") + _mkv_elem("63a2", cfg)
+                + _mkv_elem("e1", _mkv_float("b5", float(sr)) + _mkv_uint("9f", ch)),
+            )
+            with open(mini_mkv, "wb") as f:
+                f.write(ebml + seg_hdr + info + _mkv_elem("1654ae6b", trk) + cluster)
+            rp = _run_ffmpeg(
+                ["ffmpeg", "-v", "error", "-xerror", "-i", mini_mkv, "-f", "null", "-"],
+                timeout=10,
+                cancel_check=cancel_check,
+            )
+            if rp.returncode == 0 and not rp.stderr.strip():
+                return cfg
+    finally:
+        if os.path.exists(mini_mkv):
+            try:
+                os.remove(mini_mkv)
+            except OSError:
+                pass
+    return b"\x11\x90"
+
+
+def _scan_mkv_multi_offset_inband_codec(
+    scan: bytes,
+    video_tno: int,
+    cluster_ranges: list[tuple[int, int]],
+    filename_hint: str = "",
+    video_strip: bytes | None = None,
+) -> tuple[str, bytes | None, int, int]:
+    """Scan keyframes across 5-6 evenly distributed Cluster offsets for out-of-band/in-band VPS/SPS/PPS."""
+    if not cluster_ranges:
+        return "unknown", None, 1920, 1080
+    n = len(cluster_ranges)
+    idxs = sorted({0, n // 5, (2 * n) // 5, (3 * n) // 5, (4 * n) // 5, n - 1})
+    collected: list[bytes] = []
+    for ci in idxs:
+        cs, ce = cluster_ranges[ci]
+        el = _parse_ebml_elem(scan, cs, min(ce, len(scan)))
+        if not el:
+            continue
+        cp = el[3]
+        while cp + 4 < el[4]:
+            cel = _parse_ebml_elem(scan, cp, el[4])
+            if not cel or cel[4] <= cp:
+                break
+            ceid, _, _, cd0, cd1 = cel
+            if ceid == 0xA3 and cd0 + 4 < cd1:
+                trk, tw = _read_vint(scan, cd0)
+                if trk == video_tno and cd0 + tw + 3 <= cd1:
+                    flags = scan[cd0 + tw + 2]
+                    if flags & 0x80:
+                        raw_p = _unwrap_mkv_first_frame(scan[cd0 + tw + 3:cd1], flags)
+                        if raw_p:
+                            collected.append((video_strip + raw_p) if video_strip else raw_p)
+            elif ceid == 0xA0 and cd0 + 4 < cd1:
+                gp = cd0
+                has_ref = False
+                blk_range = None
+                while gp + 2 < cd1:
+                    gel = _parse_ebml_elem(scan, gp, cd1)
+                    if not gel or gel[4] <= gp:
+                        break
+                    if gel[0] == 0xA1 and gel[3] + 4 < gel[4]:
+                        blk_range = (gel[3], gel[4])
+                    elif gel[0] == 0xFB:
+                        has_ref = True
+                    gp = gel[4]
+                if blk_range and not has_ref:
+                    trk, tw = _read_vint(scan, blk_range[0])
+                    if trk == video_tno and blk_range[0] + tw + 3 <= blk_range[1]:
+                        flags = scan[blk_range[0] + tw + 2]
+                        raw_p = _unwrap_mkv_first_frame(scan[blk_range[0] + tw + 3:blk_range[1]], flags)
+                        if raw_p:
+                            collected.append((video_strip + raw_p) if video_strip else raw_p)
+            cp = cd1
+        if collected:
+            det = _detect_video_codec_from_nals(collected, filename_hint=filename_hint)
+            if det[1] is not None:
+                return det
+    if collected:
+        return _detect_video_codec_from_nals(collected, filename_hint=filename_hint)
+    return "unknown", None, 1920, 1080
+
+
+def _build_mkv_aux_track_entry(
+    tno: int,
+    unwrapped_samples: list[bytes],
+    had_block_group: bool,
+    aac_priv: bytes | None = None,
+) -> bytes | None:
     """비-비디오 트랙(오디오/자막)의 프레임 바이트를 분석해 MKV TrackEntry(0xAE)를 생성한다."""
     first = next((s for s in unwrapped_samples if s), b"")
     head16 = first[:16]
@@ -1474,6 +2089,15 @@ def _build_mkv_aux_track_entry(tno: int, unwrapped_samples: list[bytes], had_blo
             _mkv_uint("d7", tno) + _mkv_uint("73c5", 1000 + tno) + _mkv_uint("83", 2)
             + _mkv_str("86", codec_id)
             + _mkv_elem("e1", _mkv_float("b5", 48000.0) + _mkv_uint("9f", chans))
+        ))
+    # 1b. Header-stripped AC-3 / E-AC-3 (0x0B77 syncword stripped via ContentCompAlgo=3)
+    if _detect_mkv_header_stripping(unwrapped_samples, is_video=False) == b"\x0b\x77":
+        ac3_info = _match_ac3_or_eac3_frame(b"\x0b\x77" + first) or {"codec_id": "A_AC3", "sample_rate": 48000, "channels": 2}
+        return _mkv_elem("ae", (
+            _mkv_uint("d7", tno) + _mkv_uint("73c5", 1000 + tno) + _mkv_uint("83", 2)
+            + _mkv_str("86", ac3_info["codec_id"])
+            + _mkv_elem("e1", _mkv_float("b5", float(ac3_info["sample_rate"])) + _mkv_uint("9f", ac3_info["channels"]))
+            + _mkv_header_strip_encoding(b"\x0b\x77")
         ))
     # 2. DTS / DTS-HD
     if any(sig in head16 for sig in (b"\x7f\xfe\x80\x01", b"\x64\x58\x20\x25", b"\x1f\xff\xe8\x00")):
@@ -1521,11 +2145,13 @@ def _build_mkv_aux_track_entry(tno: int, unwrapped_samples: list[bytes], had_blo
             + _mkv_str("86", "A_MPEG/L3")
             + _mkv_elem("e1", _mkv_float("b5", 48000.0) + _mkv_uint("9f", 2))
         ))
-    # 7. Default AAC Audio with standard 48kHz stereo AudioSpecificConfig (\x11\x90)
+    # 7. Default AAC Audio with probed or standard 48kHz stereo AudioSpecificConfig (\x11\x90)
+    aac_cfg = aac_priv or b"\x11\x90"
+    aac_sr, aac_ch = _parse_aac_asc_info(aac_cfg)
     return _mkv_elem("ae", (
         _mkv_uint("d7", tno) + _mkv_uint("73c5", 1000 + tno) + _mkv_uint("83", 2)
-        + _mkv_str("86", "A_AAC") + _mkv_elem("63a2", b"\x11\x90")
-        + _mkv_elem("e1", _mkv_float("b5", 48000.0) + _mkv_uint("9f", 2))
+        + _mkv_str("86", "A_AAC") + _mkv_elem("63a2", aac_cfg)
+        + _mkv_elem("e1", _mkv_float("b5", float(aac_sr)) + _mkv_uint("9f", aac_ch))
     ))
 
 
@@ -2307,30 +2933,62 @@ def _recover_mkv_dynamic(
         if not track_samples:
             raise ValueError("No valid Matroska track blocks extracted from clusters")
 
-        # 4. 비디오 트랙 자동 판별 (트랙 번호 1 고정 가정 제거 + 키프레임 페이로드 우선 검사)
+        # 4. 비디오 트랙 자동 판별 (트랙 번호 1 고정 가정 제거 + Header Stripping + 다중 오프셋 키프레임 스캔)
         video_tno = None
+        video_strip: bytes | None = None
         best_codec = ("unknown", None, 1920, 1080)
         for tno in sorted(track_samples.keys()):
             probe_list = track_kf_samples.get(tno, []) + track_samples[tno]
             detected = _detect_video_codec_from_nals(probe_list, filename_hint=fname)
+            strip_cand: bytes | None = None
+            if detected[0] == "unknown":
+                strip_cand = _detect_mkv_header_stripping(probe_list, is_video=True)
+                if strip_cand:
+                    detected = _detect_video_codec_from_nals([strip_cand + s for s in probe_list], filename_hint=fname)
             if detected[0] in ("hevc", "avc"):
                 if detected[1] is not None:
                     video_tno = tno
+                    video_strip = strip_cand
                     best_codec = detected
                     break
                 if video_tno is None:
                     video_tno = tno
+                    video_strip = strip_cand
                     best_codec = detected
 
         if video_tno is None:
             video_tno = sorted(track_samples.keys())[0]
             probe_list = track_kf_samples.get(video_tno, []) + track_samples[video_tno]
-            best_codec = _detect_video_codec_from_nals(probe_list, filename_hint=fname)
+            strip_cand = _detect_mkv_header_stripping(probe_list, is_video=True)
+            if strip_cand:
+                video_strip = strip_cand
+                best_codec = _detect_video_codec_from_nals([strip_cand + s for s in probe_list], filename_hint=fname)
+            else:
+                best_codec = _detect_video_codec_from_nals(probe_list, filename_hint=fname)
 
         codec_kind, priv, vid_w, vid_h = best_codec
+        if priv is None and video_tno is not None:
+            multi = _scan_mkv_multi_offset_inband_codec(
+                scan, video_tno, cluster_ranges, filename_hint=fname, video_strip=video_strip
+            )
+            if multi[0] in ("hevc", "avc") and (multi[1] is not None or codec_kind == "unknown"):
+                codec_kind, priv, vid_w, vid_h = multi
+
         kf_cluster_off = first_idr_cluster_by_track.get(
             video_tno, first_kf_cluster_by_track.get(video_tno, cluster_start)
         )
+
+        tmp_dir = os.path.dirname(tmp_out) or "/tmp"
+        aux_aac_privs: dict[int, bytes] = {}
+        audio_track_count = 0
+        for tno in sorted(track_samples.keys()):
+            if tno == video_tno:
+                continue
+            probe_aux = _build_mkv_aux_track_entry(tno, track_samples[tno], track_block_groups.get(tno, False))
+            if probe_aux and b"\x83\x81\x02" in probe_aux:
+                audio_track_count += 1
+            if probe_aux and b"A_AAC" in probe_aux:
+                aux_aac_privs[tno] = _probe_mkv_aac_config(tno, track_samples[tno], tmp_dir, cancel_check=cancel_check)
 
         ebml = _mkv_elem(
             "1a45dfa3",
@@ -2353,18 +3011,25 @@ def _recover_mkv_dynamic(
                     if v_priv:
                         vid_elems += _mkv_elem("63a2", v_priv)
                     vid_elems += _mkv_elem("e0", _mkv_uint("b0", vw) + _mkv_uint("ba", vh))
+                    if video_strip:
+                        vid_elems += _mkv_header_strip_encoding(video_strip)
                     t_buf.extend(_mkv_elem("ae", vid_elems))
                 elif include_aux:
-                    aux = _build_mkv_aux_track_entry(tno, track_samples[tno], track_block_groups.get(tno, False))
+                    aux = _build_mkv_aux_track_entry(
+                        tno,
+                        track_samples[tno],
+                        track_block_groups.get(tno, False),
+                        aac_priv=aux_aac_privs.get(tno),
+                    )
                     if aux:
                         t_buf.extend(aux)
             return ebml + seg_hdr + info + _mkv_elem("1654ae6b", bytes(t_buf))
 
         # Out-of-band CodecPrivate가 누락된 경우 SEI/프리셋 완전 Cluster 단위 미니 MKV 프로브 수행
         if priv is None and codec_kind in ("hevc", "avc"):
-            tmp_dir = os.path.dirname(tmp_out) or "/tmp"
             kf_for_vid = track_idr_samples.get(video_tno) or track_kf_samples.get(video_tno, [])
-            mkv_samples = (kf_for_vid + track_samples[video_tno])[:4]
+            mkv_samples_raw = (kf_for_vid + track_samples[video_tno])[:4]
+            mkv_samples = [(video_strip + s) if video_strip else s for s in mkv_samples_raw]
             probe_blob = b"".join(mkv_samples)
             cands = _synthesize_codec_candidates(
                 probe_blob,
@@ -2445,8 +3110,15 @@ def _recover_mkv_dynamic(
             remux_attempts = [
                 ["ffmpeg", "-y", "-v", "error", "-fflags", "+genpts", "-i", raw_mkv, "-map", "0", "-c", "copy", "-f", "matroska", tmp_out],
                 ["ffmpeg", "-y", "-v", "error", "-fflags", "+genpts", "-i", raw_mkv, "-map", "0:v:0", "-map", "0:a?", "-dn", "-sn", "-c", "copy", "-f", "matroska", tmp_out],
-                ["ffmpeg", "-y", "-v", "error", "-fflags", "+genpts", "-i", raw_mkv, "-map", "0:v:0", "-c", "copy", "-f", "matroska", tmp_out],
             ]
+            if audio_track_count >= 2:
+                for ai in range(min(audio_track_count, 4)):
+                    remux_attempts.append(
+                        ["ffmpeg", "-y", "-v", "error", "-fflags", "+genpts", "-i", raw_mkv, "-map", "0:v:0", "-map", f"0:a:{ai}", "-dn", "-sn", "-c", "copy", "-f", "matroska", tmp_out]
+                    )
+            remux_attempts.append(
+                ["ffmpeg", "-y", "-v", "error", "-fflags", "+genpts", "-i", raw_mkv, "-map", "0:v:0", "-c", "copy", "-f", "matroska", tmp_out]
+            )
             last_remux_err = ""
             for cmd in remux_attempts:
                 r = _run_ffmpeg(cmd, timeout=900, cancel_check=cancel_check)
@@ -2492,6 +3164,22 @@ def _recover_stream_salvage(
                     detected_raw_fmt = "mpegts"
                     break
                 ts_off = head.find(b"\x47", ts_off + 1)
+
+            # 1b. MPEG-PS Pack Header (00 00 01 BA) for .vob / .mpg / .mpeg
+            if detected_raw_fmt is None and ext in (".vob", ".mpg", ".mpeg"):
+                ps_pos = 0
+                while ps_pos < min(len(head), 4 * 1024 * 1024):
+                    ps_idx = head.find(b"\x00\x00\x01\xba", ps_pos)
+                    if ps_idx == -1 or ps_idx + 14 >= len(head):
+                        break
+                    b4 = head[ps_idx + 4]
+                    if (b4 & 0xC4) == 0x44 or (b4 & 0xF0) == 0x20:
+                        win = head[ps_idx:ps_idx + 16384]
+                        if b"\x00\x00\x01\xe0" in win or b"\x00\x00\x01\xbd" in win or b"\x00\x00\x01\xbb" in win:
+                            start_off = enclen + ps_idx
+                            detected_raw_fmt = "mpeg"
+                            break
+                    ps_pos = ps_idx + 4
 
             # 2. CCTV Raw Annex-B H.264/HEVC start-code fallback (e.g. 26M00S.mp4.nsm)
             if detected_raw_fmt is None:
@@ -2558,7 +3246,12 @@ def _recover_stream_salvage(
                 src.seek(start_off)
                 _copy_range(src, dst, osize - start_off, cancel_check=cancel_check)
 
-        fmt = "matroska" if ext == ".mkv" else ("mpegts" if ext in (".ts", ".m2ts") else "mp4")
+        fmt = (
+            "matroska" if ext == ".mkv"
+            else ("mpegts" if ext in (".ts", ".m2ts")
+                  else ("vob" if ext == ".vob"
+                        else ("mpeg" if ext in (".mpg", ".mpeg") else "mp4")))
+        )
         attempts: list[tuple[list[str], str]] = []
         if detected_raw_fmt in ("h264", "hevc"):
             alt = "hevc" if detected_raw_fmt == "h264" else "h264"
@@ -2686,17 +3379,45 @@ def recover_and_verify_video(
             raise
         except Exception:
             method = _recover_stream_salvage(src_nsm_path, out_path, orig_size, enc_len, ext, cancel_check=cancel_check)
+    elif ext == ".avi":
+        from app.engines.avi_engine import recover_avi_file
+        try:
+            method = recover_avi_file(src_nsm_path, out_path, orig_size, enc_len, cancel_check=cancel_check)
+        except (JobCancelledError, UnrecoverableFormatError):
+            raise
+        except Exception:
+            method = _recover_stream_salvage(src_nsm_path, out_path, orig_size, enc_len, ext, cancel_check=cancel_check)
+    elif ext in (".wmv", ".asf"):
+        from app.engines.wmv_engine import recover_wmv_file
+        try:
+            method = recover_wmv_file(src_nsm_path, out_path, orig_size, enc_len, cancel_check=cancel_check)
+        except (JobCancelledError, UnrecoverableFormatError):
+            raise
+        except Exception:
+            method = _recover_stream_salvage(src_nsm_path, out_path, orig_size, enc_len, ext, cancel_check=cancel_check)
     elif ext in (".mp4", ".mov", ".m4v", ".3gp"):
         with open(src_nsm_path, "rb") as f:
             f.seek(enc_len)
             probe_head = f.read(min(32 * 1024 * 1024, max(0, orig_size - enc_len)))
+            is_disguised_mkv = b"\x1f\x43\xb6\x75" in probe_head[:1024 * 1024]
+            is_disguised_avi = (
+                not is_disguised_mkv
+                and b"00dc" in probe_head[:1024 * 1024]
+                and (b"01wb" in probe_head[:1024 * 1024] or b"00wb" in probe_head[:1024 * 1024])
+            )
             stco_pos = probe_head.find(b"stco")
             if stco_pos == -1:
                 stco_pos = probe_head.find(b"co64")
-            mdat_pos = probe_head.find(b"mdat")
-            is_faststart = (mdat_pos >= 4 and stco_pos != -1 and stco_pos < mdat_pos)
+            mdat_info = _find_faststart_mdat(probe_head, enc_len, orig_size)
+            mdat_pos = (mdat_info[0] - 4) if mdat_info else -1
+            is_faststart = (mdat_pos >= 0 and stco_pos != -1 and stco_pos < mdat_pos)
 
-        if not is_faststart:
+        if is_disguised_mkv:
+            method = _recover_mkv_dynamic(src_nsm_path, out_path, orig_size, enc_len, cancel_check=cancel_check)
+        elif is_disguised_avi:
+            from app.engines.avi_engine import recover_avi_file
+            method = recover_avi_file(src_nsm_path, out_path, orig_size, enc_len, cancel_check=cancel_check)
+        elif not is_faststart:
             try:
                 method = _recover_tail_moov(src_nsm_path, out_path, orig_size, enc_len, cancel_check=cancel_check)
             except JobCancelledError:
@@ -2704,22 +3425,65 @@ def recover_and_verify_video(
             except Exception:
                 method = _recover_stream_salvage(src_nsm_path, out_path, orig_size, enc_len, ext, cancel_check=cancel_check)
         else:
-            layout = _extract_faststart_layout(src_nsm_path, orig_size, enc_len)
-            sib = find_sibling_avcc(src_nsm_path, sibling_bytes=sibling_head_bytes)
+            layout = _extract_faststart_layout(src_nsm_path, orig_size, enc_len, cancel_check=cancel_check)
+            sib = find_sibling_codec_config(src_nsm_path, sibling_bytes=sibling_head_bytes)
+            sib_ok = False
             if sib:
-                avcc_box, w, h = sib
-                method = _recover_faststart_with_avcc(
-                    src_nsm_path, out_path, orig_size, enc_len, avcc_box, w, h,
-                    cancel_check=cancel_check, layout=layout,
-                )
-            else:
-                try:
-                    method = _recover_faststart_inband_aud(
-                        src_nsm_path, out_path, orig_size, enc_len, cancel_check=cancel_check
+                sib_tag, sib_box, w, h = sib
+                sib_hevc = sib_tag in (b"hvc1", b"hev1")
+                if sib_tag in (b"avc1", b"hvc1", b"hev1"):
+                    if _probe_faststart_mini_mp4(
+                        src_nsm_path, orig_size, layout, sib_box, w, h, sib_hevc, tmp_dir, cancel_check=cancel_check
+                    ):
+                        method = _recover_faststart_with_avcc(
+                            src_nsm_path, out_path, orig_size, enc_len, sib_box, w, h,
+                            is_hevc=sib_hevc, cancel_check=cancel_check, layout=layout, codec_tag=sib_tag,
+                        )
+                        sib_ok = True
+                else:
+                    method = _recover_faststart_with_avcc(
+                        src_nsm_path, out_path, orig_size, enc_len, sib_box, w, h,
+                        is_hevc=False, cancel_check=cancel_check, layout=layout, codec_tag=sib_tag,
                     )
-                except JobCancelledError:
-                    raise
-                except Exception:
+                    sib_ok = True
+
+            if not sib_ok:
+                inband_ok = False
+                if layout.get("carved_sps") and layout.get("carved_pps"):
+                    try:
+                        c_vps = layout.get("carved_vps")
+                        c_sps = layout["carved_sps"]
+                        c_pps = layout["carved_pps"]
+                        if c_vps:
+                            w, h, cf, bdl, bdc = _parse_hevc_sps_info(c_sps)
+                            c_box = _box(b"hvcC", _build_hvcc(c_vps, c_sps, c_pps, cf, bdl, bdc))
+                            method = _recover_faststart_with_avcc(
+                                src_nsm_path, out_path, orig_size, enc_len, c_box, w, h,
+                                is_hevc=True, cancel_check=cancel_check, layout=layout,
+                            )
+                        else:
+                            w, h = _parse_sps_wh(c_sps)
+                            c_box = _make_avcc_from_sps_pps(c_sps, c_pps)
+                            method = _recover_faststart_with_avcc(
+                                src_nsm_path, out_path, orig_size, enc_len, c_box, w, h,
+                                is_hevc=False, cancel_check=cancel_check, layout=layout,
+                            )
+                        inband_ok = True
+                    except Exception:
+                        inband_ok = False
+
+                if not inband_ok:
+                    try:
+                        method = _recover_faststart_inband_aud(
+                            src_nsm_path, out_path, orig_size, enc_len, cancel_check=cancel_check
+                        )
+                        inband_ok = True
+                    except JobCancelledError:
+                        raise
+                    except Exception:
+                        inband_ok = False
+
+                if not inband_ok:
                     # 1. mdat 첫 chunk/오프셋에서 x264 SEI 또는 4B NAL 코덱 판별
                     mdat_off = layout["orig_mdat_off"]
                     video_probe_samples: list[bytes] = []

@@ -436,6 +436,73 @@ def _write_raw_zip_entries(
         ))
 
 
+def _recover_7z_or_rar_archive(
+    src_nsm_path: str,
+    out_path: str,
+    orig_size: int,
+    enc_len: int,
+    ext: str,
+    cancel_check: Callable[[], bool] | None = None,
+) -> tuple[str, dict]:
+    """Handle .7z and .rar archives: carve surviving archive past enc_len or fail clearly if header locked."""
+    import tempfile
+
+    _check_cancel(cancel_check)
+    sigs = (b"7z\xbc\xaf\x27\x1c",) if ext == ".7z" else (b"Rar!\x1a\x07\x01\x00", b"Rar!\x1a\x07\x00")
+    sig_off = -1
+    with open(src_nsm_path, "rb") as src:
+        src.seek(enc_len)
+        probe = src.read(min(64 * 1024 * 1024, max(0, orig_size - enc_len)))
+        for s in sigs:
+            idx = probe.find(s)
+            if idx != -1:
+                sig_off = enc_len + idx
+                break
+
+        if sig_off != -1:
+            with open(out_path, "wb") as dst:
+                src.seek(sig_off)
+                rem = orig_size - sig_off
+                while rem > 0:
+                    _check_cancel(cancel_check)
+                    chunk = src.read(min(4 * 1024 * 1024, rem))
+                    if not chunk:
+                        break
+                    dst.write(chunk)
+                    rem -= len(chunk)
+            if shutil.which("7z"):
+                r = subprocess.run(["7z", "t", "-y", out_path], capture_output=True, text=True, timeout=180)
+                if r.returncode != 0:
+                    raise UnrecoverableFormatError(f"{ext} 아카이브 무결성 검증 실패: {(r.stderr or r.stdout)[:160]}")
+            return f"archive_carve_{ext.lstrip('.')}", {
+                "ok": True,
+                "kept": 1,
+                "total": 1,
+                "detail": f"Archive OK ({ext} signature carved at {sig_off})",
+            }
+
+    # Try salvaging partial members if 7z CLI can extract unencrypted files
+    if shutil.which("7z"):
+        with tempfile.TemporaryDirectory(prefix="nsm_7z_") as xdir:
+            r = subprocess.run(["7z", "x", "-y", f"-o{xdir}", src_nsm_path], capture_output=True, text=True, timeout=180)
+            extracted_files = [p for p in Path(xdir).rglob("*") if p.is_file() and p.stat().st_size > 0]
+            if extracted_files:
+                a_cmd = ["7z", "a", "-y", out_path, "."] if ext == ".7z" else None
+                if a_cmd:
+                    ar = subprocess.run(a_cmd, cwd=xdir, capture_output=True, text=True, timeout=180)
+                    if ar.returncode == 0 and os.path.exists(out_path):
+                        return f"7z_salvage_members({len(extracted_files)})", {
+                            "ok": True,
+                            "kept": len(extracted_files),
+                            "total": len(extracted_files),
+                            "detail": f"Archive OK (7z salvaged {len(extracted_files)} members)",
+                        }
+
+    raise UnrecoverableFormatError(
+        f"{ext} 아카이브 헤더가 암호화 구간({enc_len}B) 내부에 잠겨 있어 복구할 수 없습니다 (7z/RAR 헤더 필요)."
+    )
+
+
 def recover_and_verify_archive(
     src_nsm_path: str,
     out_path: str,
@@ -447,6 +514,11 @@ def recover_and_verify_archive(
     """Carve intact ZIP/ZIP64/AES/Office/EPUB entries past encrypted prefix and verify archive integrity."""
     _check_cancel(cancel_check)
     ext = orig_ext.lower()
+    if ext in (".7z", ".rar"):
+        return _recover_7z_or_rar_archive(
+            src_nsm_path, out_path, orig_size, enc_len, ext, cancel_check=cancel_check
+        )
+
     kept = 0
     total_cd = 0
     synthesized = 0
@@ -454,7 +526,7 @@ def recover_and_verify_archive(
     with open(src_nsm_path, "rb") as src:
         entries: list[dict] = []
         used_forward_carve = False
-        tail_len = min(16 * 1024 * 1024, orig_size)
+        tail_len = min(64 * 1024 * 1024, orig_size)
         src.seek(orig_size - tail_len)
         tail_buf = src.read(tail_len)
 

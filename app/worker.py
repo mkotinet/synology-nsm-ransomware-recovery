@@ -25,6 +25,7 @@ from app.config import (
     get_nas_roots,
     get_staging_dir_for_nas_target,
     resolve_nas_path,
+    should_skip_nas_dir,
     to_display_nas_path,
 )
 from app.db import Database
@@ -193,7 +194,12 @@ class RecoveryWorker:
         unrec_cnt = 0
         ransom_notes = 0
         scanned_dirs = 0
+        skipped_mounts: list[str] = []
         last_prog_ts = time.time()
+        try:
+            root_dev = os.stat(target, follow_symlinks=False).st_dev
+        except OSError:
+            root_dev = None
         stack = [target]
 
         try:
@@ -206,10 +212,19 @@ class RecoveryWorker:
                 except OSError:
                     continue
 
+                sub_dirs: list[Path] = []
                 for ent in entries:
                     if ent.is_dir(follow_symlinks=False):
-                        if ent.name not in SKIP_SYSTEM_DIRS and not ent.name.startswith("@"):
-                            stack.append(Path(ent.path))
+                        if should_skip_nas_dir(ent.name, ent.path):
+                            continue
+                        if root_dev is not None:
+                            try:
+                                if os.stat(ent.path, follow_symlinks=False).st_dev != root_dev:
+                                    skipped_mounts.append(to_display_nas_path(Path(ent.path)))
+                                    continue
+                            except OSError:
+                                continue
+                        sub_dirs.append(Path(ent.path))
                     elif ent.is_file(follow_symlinks=False):
                         if ent.name in RANSOM_NOTES_NAMES:
                             ransom_notes += 1
@@ -244,6 +259,8 @@ class RecoveryWorker:
                             })
                             if len(items) >= max_items:
                                 break
+                if sub_dirs:
+                    stack.extend(reversed(sub_dirs))
 
                 now_ts = time.time()
                 if now_ts - last_prog_ts >= 1.5:
@@ -262,6 +279,7 @@ class RecoveryWorker:
                 "top_exts": dict(ext_counts.most_common(20)),
                 "ransom_notes": ransom_notes,
                 "scanned_dirs": scanned_dirs,
+                "skipped_mounts": skipped_mounts[:20],
                 "truncated": len(items) >= max_items,
             }
             self.db.finish_scan(
@@ -630,6 +648,14 @@ class RecoveryWorker:
             method, verify = recover_and_verify_file(
                 str(src_path), str(staged_out), harr, cancel_check=cancel_fn
             )
+            promoted_ext = str(verify.get("promoted_ext") or "").strip()
+            if promoted_ext and not orig_name.lower().endswith(promoted_ext.lower()):
+                new_orig_name = str(Path(orig_name).with_suffix(promoted_ext))
+                new_staged = staged_out.with_name(new_orig_name)
+                os.replace(staged_out, new_staged)
+                staged_out = new_staged
+                orig_name = new_orig_name
+                base_rec["orig_name"] = orig_name
             out_sz = staged_out.stat().st_size
             if out_sz <= 0:
                 raise RuntimeError("복구 출력 파일 크기가 0바이트입니다.")
@@ -812,6 +838,14 @@ class RecoveryWorker:
             method, verify = recover_and_verify_file(
                 str(local_nsm), str(local_out), harr, sibling_head_bytes=sibling_head, cancel_check=cancel_fn
             )
+            promoted_ext = str(verify.get("promoted_ext") or "").strip()
+            if promoted_ext and not orig_name.lower().endswith(promoted_ext.lower()):
+                new_orig_name = str(Path(orig_name).with_suffix(promoted_ext))
+                new_local_out = local_out.with_name(new_orig_name)
+                os.replace(local_out, new_local_out)
+                local_out = new_local_out
+                orig_name = new_orig_name
+                base_rec["orig_name"] = orig_name
             out_sz = local_out.stat().st_size
 
             base_rec.update({

@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
-  <meta name="app-version" content="2.2.0">
+  <meta name="app-version" content="2.3.0">
   <meta name="theme-color" content="#0b0f17">
   <meta name="mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-capable" content="yes">
@@ -12,7 +12,7 @@
   <link rel="manifest" href="/manifest.json">
   <link rel="icon" type="image/png" sizes="192x192" href="/static/icons/icon-192.png">
   <link rel="apple-touch-icon" sizes="180x180" href="/static/icons/apple-touch-icon.png">
-  <link rel="stylesheet" href="/static/style.css?v=2.2.0">
+  <link rel="stylesheet" href="/static/style.css?v=2.3.0">
 </head>
 <body>
   <!-- 0) 비인가자 정보 노출 원천 차단 인증 게이트웨이 -->
@@ -70,7 +70,7 @@
           <div class="brand-group">
             <img src="/static/icons/icon-192.png" alt="" class="brand-logo" width="36" height="36">
             <div>
-              <h1 class="brand-title">NSM Recovery Hub <span class="ver-pill" id="verBadge">v2.2.0</span></h1>
+              <h1 class="brand-title">NSM Recovery Hub <span class="ver-pill" id="verBadge">v2.3.0</span></h1>
               <p class="brand-sub" id="kstClock">KST 동기화 중...</p>
             </div>
           </div>
@@ -159,6 +159,7 @@
                 <option value="3000" selected>최대 3,000건</option>
                 <option value="10000">최대 10,000건</option>
                 <option value="20000">최대 20,000건</option>
+                <option value="50000">최대 50,000건</option>
               </select>
               <button type="button" class="btn-primary" id="btnNasScan">🔍 .nsm 스캔</button>
             </div>
@@ -205,6 +206,9 @@
               <button type="button" class="pill-btn" data-cat="audio">🎵 오디오</button>
               <button type="button" class="pill-btn" data-cat="archive">📦 압축</button>
               <button type="button" class="pill-btn" data-cat="office">📊 오피스</button>
+              <button type="button" class="pill-btn" data-cat="hwp">📝 한글·문서</button>
+              <button type="button" class="pill-btn" data-cat="subtitle">💬 자막</button>
+              <button type="button" class="pill-btn" data-cat="text">📃 텍스트</button>
               <button type="button" class="pill-btn" data-cat="image">🖼️ 사진</button>
               <button type="button" class="pill-btn" data-cat="pdf">📄 PDF</button>
             </div>
@@ -270,6 +274,7 @@
                 <option value="3000">최대 3,000건</option>
                 <option value="10000">최대 10,000건</option>
                 <option value="20000">최대 20,000건</option>
+                <option value="50000">최대 50,000건</option>
               </select>
               <button type="button" class="btn-primary" id="btnGdriveScan">🔍 Google Drive .nsm 정밀 스캔</button>
               <button type="button" class="btn-chip" id="btnGdriveUp" disabled>⬆ 상위 폴더</button>
@@ -318,6 +323,9 @@
               <button type="button" class="pill-btn" data-gd-cat="audio">🎵 오디오</button>
               <button type="button" class="pill-btn" data-gd-cat="archive">📦 압축</button>
               <button type="button" class="pill-btn" data-gd-cat="office">📊 오피스</button>
+              <button type="button" class="pill-btn" data-gd-cat="hwp">📝 한글·문서</button>
+              <button type="button" class="pill-btn" data-gd-cat="subtitle">💬 자막</button>
+              <button type="button" class="pill-btn" data-gd-cat="text">📃 텍스트</button>
               <button type="button" class="pill-btn" data-gd-cat="image">🖼️ 사진</button>
               <button type="button" class="pill-btn" data-gd-cat="pdf">📄 PDF</button>
             </div>
@@ -514,7 +522,7 @@
   <div class="modal-backdrop hidden" id="modalWhatsNew">
     <div class="modal-sheet">
       <div class="modal-header">
-        <h3>🚀 새로운 업데이트 <span class="ver-pill" id="whatsNewVerBadge">v2.2.0</span></h3>
+        <h3>🚀 새로운 업데이트 <span class="ver-pill" id="whatsNewVerBadge">v2.3.0</span></h3>
         <button type="button" class="btn-close-modal" id="btnCloseWhatsNew">✕</button>
       </div>
       <div class="modal-body" id="whatsNewBody"></div>
@@ -549,6 +557,6 @@
   </div>
 
   <div class="toast-container" id="toastContainer"></div>
-  <script src="/static/app.js?v=2.2.0"></script>
+  <script src="/static/app.js?v=2.3.0"></script>
 </body>
 </html>

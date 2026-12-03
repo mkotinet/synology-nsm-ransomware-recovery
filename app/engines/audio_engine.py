@@ -55,10 +55,10 @@ def _mp3_frame_len(buf: bytes, pos: int) -> tuple[int, int] | None:
 
 
 def _recover_mp3(src_path: str, out_path: str, orig_size: int, enc_len: int) -> str:
-    """Scan past encrypted prefix for 3 consecutive valid MPEG frames & preserve trailing ID3v1."""
+    """Scan past encrypted prefix (up to 16MB for large ID3v2 cover art) for 3 consecutive valid MPEG frames."""
     with open(src_path, "rb") as src:
         src.seek(enc_len)
-        probe = src.read(min(1024 * 1024, max(0, orig_size - enc_len)))
+        probe = src.read(min(16 * 1024 * 1024, max(0, orig_size - enc_len)))
         sync_pos = -1
         for i in range(max(0, len(probe) - 16)):
             f1 = _mp3_frame_len(probe, i)
@@ -135,6 +135,234 @@ def _recover_wav(src_path: str, out_path: str, orig_size: int, enc_len: int) -> 
             dst.write(c)
             rem -= len(c)
     return f"wav_riff_rebuild(pcm_start={pcm_start})"
+
+
+_FLAC_SR_TABLE = {
+    1: 88200, 2: 176400, 3: 192000, 4: 8000, 5: 16000, 6: 22050,
+    7: 24000, 8: 32000, 9: 44100, 10: 48000, 11: 96000,
+}
+_FLAC_BPS_TABLE = {1: 8, 2: 12, 4: 16, 5: 20, 6: 24}
+
+
+def _flac_crc8(data: bytes) -> int:
+    """Compute FLAC frame header CRC-8 (polynomial 0x07)."""
+    crc = 0
+    for byte in data:
+        crc ^= byte
+        for _ in range(8):
+            crc = ((crc << 1) ^ 0x07) & 0xFF if (crc & 0x80) else ((crc << 1) & 0xFF)
+    return crc
+
+
+def _parse_flac_frame_header(buf: bytes, off: int) -> dict | None:
+    """Parse and CRC-8 validate a FLAC frame header at buf[off]."""
+    n = len(buf)
+    if off + 6 > n:
+        return None
+    b0, b1, b2, b3 = buf[off], buf[off + 1], buf[off + 2], buf[off + 3]
+    if b0 != 0xFF or (b1 & 0xFE) != 0xF8 or (b3 & 0x01) != 0:
+        return None
+    bs_code = b2 >> 4
+    sr_code = b2 & 0x0F
+    ch_assign = b3 >> 4
+    bps_code = (b3 >> 1) & 0x07
+    if bs_code == 0 or sr_code in (0, 15) or ch_assign >= 11 or bps_code not in _FLAC_BPS_TABLE:
+        return None
+
+    channels = (ch_assign + 1) if ch_assign <= 7 else 2
+    bps = _FLAC_BPS_TABLE[bps_code]
+
+    # UTF-8 coded frame or sample number at off + 4
+    pos = off + 4
+    if pos >= n:
+        return None
+    v0 = buf[pos]
+    if (v0 & 0x80) == 0:
+        extra = 0
+    else:
+        ones = 0
+        mask = 0x80
+        while mask and (v0 & mask):
+            ones += 1
+            mask >>= 1
+        if not (2 <= ones <= 7):
+            return None
+        extra = ones - 1
+    if pos + 1 + extra > n:
+        return None
+    for k in range(1, 1 + extra):
+        if (buf[pos + k] & 0xC0) != 0x80:
+            return None
+    pos += 1 + extra
+
+    if bs_code == 1:
+        block_size = 192
+    elif 2 <= bs_code <= 5:
+        block_size = 576 << (bs_code - 2)
+    elif bs_code == 6:
+        if pos + 1 > n:
+            return None
+        block_size = buf[pos] + 1
+        pos += 1
+    elif bs_code == 7:
+        if pos + 2 > n:
+            return None
+        block_size = struct.unpack_from(">H", buf, pos)[0] + 1
+        pos += 2
+    else:
+        block_size = 256 << (bs_code - 8)
+
+    if sr_code in _FLAC_SR_TABLE:
+        sample_rate = _FLAC_SR_TABLE[sr_code]
+    elif sr_code == 12:
+        if pos + 1 > n:
+            return None
+        sample_rate = buf[pos] * 1000
+        pos += 1
+    elif sr_code == 13:
+        if pos + 2 > n:
+            return None
+        sample_rate = struct.unpack_from(">H", buf, pos)[0]
+        pos += 2
+    elif sr_code == 14:
+        if pos + 2 > n:
+            return None
+        sample_rate = struct.unpack_from(">H", buf, pos)[0] * 10
+        pos += 2
+    else:
+        return None
+
+    if pos >= n or sample_rate <= 0:
+        return None
+    if _flac_crc8(buf[off:pos]) != buf[pos]:
+        return None
+    return {
+        "block_size": block_size,
+        "sample_rate": sample_rate,
+        "channels": channels,
+        "bits_per_sample": bps,
+        "hdr_len": pos + 1 - off,
+    }
+
+
+def _build_flac_streaminfo_header(block_size: int, sample_rate: int, channels: int, bits_per_sample: int) -> bytes:
+    """Construct 42-byte 'fLaC' + last-metadata STREAMINFO block."""
+    bs = max(16, min(65535, int(block_size)))
+    packed = (
+        ((int(sample_rate) & 0xFFFFF) << 44)
+        | (((int(channels) - 1) & 0x7) << 41)
+        | (((int(bits_per_sample) - 1) & 0x1F) << 36)
+    )
+    si = struct.pack(">HH", bs, bs) + b"\x00\x00\x00\x00\x00\x00" + struct.pack(">Q", packed) + (b"\x00" * 16)
+    return b"fLaC\x80\x00\x00\x22" + si
+
+
+def _recover_flac(
+    src_path: str,
+    out_path: str,
+    orig_size: int,
+    enc_len: int,
+    cancel_check: Callable[[], bool] | None = None,
+) -> str:
+    """Scan past enc_len for CRC-8 validated FLAC frames, synthesize 42B fLaC+STREAMINFO, and remux."""
+    _check_cancel(cancel_check)
+    with open(src_path, "rb") as src:
+        src.seek(enc_len)
+        probe = src.read(min(4 * 1024 * 1024, max(0, orig_size - enc_len)))
+
+        # Check direct intact 'fLaC' marker past enc_len first
+        flac_idx = probe.find(b"fLaC")
+        synth_hdr = b""
+        sync_abs = -1
+        tag_desc = ""
+
+        if flac_idx != -1 and flac_idx + 42 < len(probe) and (probe[flac_idx + 4] & 0x7F) == 0:
+            sync_abs = enc_len + flac_idx
+            tag_desc = "flac_marker"
+        else:
+            pos = 0
+            best_single: tuple[int, dict] | None = None
+            n = len(probe)
+            while pos + 6 < n:
+                _check_cancel(cancel_check)
+                idx = probe.find(b"\xff", pos)
+                if idx == -1 or idx + 6 >= n:
+                    break
+                if (probe[idx + 1] & 0xFE) == 0xF8:
+                    info = _parse_flac_frame_header(probe, idx)
+                    if info:
+                        if best_single is None:
+                            best_single = (idx, info)
+                        # Confirm a consecutive valid CRC-8 FLAC frame with matching stream parameters
+                        confirmed = False
+                        nxt = idx + 16
+                        limit = min(n - 6, idx + 131072)
+                        while nxt < limit:
+                            j = probe.find(b"\xff", nxt, limit)
+                            if j == -1:
+                                break
+                            if (probe[j + 1] & 0xFE) == 0xF8:
+                                info2 = _parse_flac_frame_header(probe, j)
+                                if (
+                                    info2
+                                    and info2["sample_rate"] == info["sample_rate"]
+                                    and info2["channels"] == info["channels"]
+                                    and info2["bits_per_sample"] == info["bits_per_sample"]
+                                ):
+                                    confirmed = True
+                                    break
+                            nxt = j + 1
+                        if confirmed:
+                            sync_abs = enc_len + idx
+                            synth_hdr = _build_flac_streaminfo_header(
+                                info["block_size"], info["sample_rate"], info["channels"], info["bits_per_sample"]
+                            )
+                            tag_desc = f"flac_streaminfo({info['sample_rate']}Hz/{info['channels']}ch/{info['bits_per_sample']}bit)"
+                            break
+                pos = idx + 1
+
+            if sync_abs == -1 and best_single is not None:
+                idx, info = best_single
+                sync_abs = enc_len + idx
+                synth_hdr = _build_flac_streaminfo_header(
+                    info["block_size"], info["sample_rate"], info["channels"], info["bits_per_sample"]
+                )
+                tag_desc = f"flac_streaminfo({info['sample_rate']}Hz/{info['channels']}ch/{info['bits_per_sample']}bit)"
+
+        if sync_abs == -1:
+            raise UnrecoverableFormatError("유효한 FLAC 프레임 동기화(CRC-8)를 암호화 구간 이후에서 찾을 수 없습니다.")
+
+        raw_flac = out_path + ".raw.flac"
+        try:
+            with open(raw_flac, "wb") as dst:
+                if synth_hdr:
+                    dst.write(synth_hdr)
+                src.seek(sync_abs)
+                rem = orig_size - sync_abs
+                while rem > 0:
+                    _check_cancel(cancel_check)
+                    chunk = src.read(min(4 * 1024 * 1024, rem))
+                    if not chunk:
+                        break
+                    dst.write(chunk)
+                    rem -= len(chunk)
+
+            if shutil.which("ffmpeg"):
+                r = _run_ffmpeg(
+                    ["ffmpeg", "-y", "-v", "error", "-fflags", "+genpts", "-i", raw_flac, "-c:a", "copy", "-f", "flac", out_path],
+                    timeout=300,
+                    cancel_check=cancel_check,
+                )
+                if r.returncode == 0 and os.path.exists(out_path) and os.path.getsize(out_path) > 128:
+                    return tag_desc
+            shutil.move(raw_flac, out_path)
+            return tag_desc
+        finally:
+            if os.path.exists(raw_flac):
+                try:
+                    os.remove(raw_flac)
+                except OSError:
+                    pass
 
 
 def _recover_audio_ffmpeg_salvage(
@@ -240,6 +468,8 @@ def recover_and_verify_audio(
         method = _recover_mp3(src_nsm_path, out_path, orig_size, enc_len)
     elif ext == ".wav":
         method = _recover_wav(src_nsm_path, out_path, orig_size, enc_len)
+    elif ext == ".flac":
+        method = _recover_flac(src_nsm_path, out_path, orig_size, enc_len, cancel_check=cancel_check)
     elif ext == ".m4a":
         try:
             from app.engines.video_engine import _recover_tail_moov

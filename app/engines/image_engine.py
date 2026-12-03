@@ -113,18 +113,45 @@ def _find_sibling_jpeg_headers(src_path: str, sibling_bytes: bytes | None = None
 
     parent = Path(src_path).parent
     if parent.is_dir():
-        try:
-            for ent in sorted(parent.iterdir()):
-                if ent.is_file() and ent.suffix.lower() in (".jpg", ".jpeg") and ent.stat().st_size > 4096:
-                    with open(ent, "rb") as f:
-                        buf = f.read(min(256 * 1024, ent.stat().st_size))
-                    hdr = _extract_jpeg_header_up_to_sos(buf)
-                    if hdr:
-                        candidates.append((ent.name, hdr))
-                        if len(candidates) >= 5:
+        def _scan_dir_for_jpegs(d: Path, limit: int) -> None:
+            try:
+                for ent in sorted(d.iterdir()):
+                    if ent.is_file() and ent.suffix.lower() in (".jpg", ".jpeg") and ent.stat().st_size > 4096:
+                        with open(ent, "rb") as f:
+                            buf = f.read(min(256 * 1024, ent.stat().st_size))
+                        hdr = _extract_jpeg_header_up_to_sos(buf)
+                        if hdr:
+                            candidates.append((ent.name, hdr))
+                            if len(candidates) >= limit:
+                                return
+            except Exception:
+                pass
+
+        _scan_dir_for_jpegs(parent, 5)
+        # Cousin sibling search (1-2 ancestor levels, max 40 subdirs, up to 8 candidates)
+        if len(candidates) < 2:
+            try:
+                from app.config import should_skip_nas_dir
+            except Exception:
+                should_skip_nas_dir = lambda name: name.startswith("@") or name.startswith("#")
+            visited_dirs: set[Path] = {parent}
+            scanned_dirs = 0
+            for anc in (parent.parent, parent.parent.parent):
+                if not anc or not anc.is_dir() or anc == anc.parent:
+                    continue
+                try:
+                    for sub in sorted(anc.iterdir()):
+                        if scanned_dirs >= 40 or len(candidates) >= 8:
                             break
-        except Exception:
-            pass
+                        if not sub.is_dir() or sub in visited_dirs or should_skip_nas_dir(sub.name):
+                            continue
+                        visited_dirs.add(sub)
+                        scanned_dirs += 1
+                        _scan_dir_for_jpegs(sub, 8)
+                except Exception:
+                    pass
+                if len(candidates) >= 8 or scanned_dirs >= 40:
+                    break
     return candidates
 
 

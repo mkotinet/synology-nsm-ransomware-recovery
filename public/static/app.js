@@ -1,5 +1,5 @@
 /* ==========================================================================
-   NSM Recovery Hub v2.2.0 — Strict CSP Frontend Controller
+   NSM Recovery Hub v2.3.0 — Strict CSP Frontend Controller
    ========================================================================== */
 (() => {
   'use strict';
@@ -45,7 +45,7 @@
     return `${(n / Math.pow(1024, idx)).toFixed(idx >= 2 ? 2 : 0)} ${units[idx]}`;
   }
 
-  const CLIENT_VERSION = document.querySelector('meta[name="app-version"]')?.getAttribute('content') || '2.2.0';
+  const CLIENT_VERSION = document.querySelector('meta[name="app-version"]')?.getAttribute('content') || '2.3.0';
   const PAGE_SIZE = 100;
   const $ = (id) => document.getElementById(id);
 

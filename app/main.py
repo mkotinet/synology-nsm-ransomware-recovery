@@ -51,7 +51,7 @@ class LoginRequest(BaseModel):
 class NasScanRequest(BaseModel):
     target_path: str = Field(..., min_length=1, max_length=500)
     decode_harr: bool = True
-    max_items: int = Field(default=3000, ge=1, le=20000)
+    max_items: int = Field(default=3000, ge=1, le=50000)
     async_mode: bool = False
 
 

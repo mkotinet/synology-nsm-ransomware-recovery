@@ -49,7 +49,22 @@ SKIP_SYSTEM_DIRS = {
     ".nsm_recovery_staging",
     ".nsm_quarantine",
     "_rescued_min_extracted",
+    "rclone_cache",
+    "PlexMediaServer",
+    "_ransom_nsm_archive",
+    "recovered_carved",
+    "recovered_drive",
 }
+
+
+def should_skip_nas_dir(dir_name: str, full_path: str = "") -> bool:
+    """Return True if a NAS directory is a system/cache/backup vault that should be skipped during scans."""
+    if dir_name in SKIP_SYSTEM_DIRS or dir_name.startswith("@") or dir_name.lower().endswith(".hbk"):
+        return True
+    norm = full_path.replace("\\", "/")
+    if "/immich_data/library/thumbs" in norm:
+        return True
+    return False
 
 RANSOM_NOTES_NAMES = {
     "READ_ME_UNLOCK_FILES.txt",
