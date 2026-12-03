@@ -479,23 +479,23 @@ class TestV230ForensicsAndEngines(unittest.TestCase):
         probed_cfg = _probe_mkv_aac_config(1, aac_samples, str(self.tmp))
         self.assertGreaterEqual(len(probed_cfg), 2)
 
-        # 2) Recover 640x360 MKV with destroyed EBML header & first cluster (past 4096B)
-        src_strip = self.tmp / "strip_av_640x360.mkv"
+        # 2) Recover 1280x720 MKV with destroyed EBML header & first cluster (past 4096B)
+        src_strip = self.tmp / "strip_av_720p_x264.mkv"
         subprocess.run(
             [
                 "ffmpeg", "-y", "-v", "error",
-                "-f", "lavfi", "-i", "testsrc=size=640x360:rate=24",
+                "-f", "lavfi", "-i", "testsrc=size=1280x720:rate=12",
                 "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000",
-                "-t", "4.0", "-c:v", "libx264", "-g", "24", "-keyint_min", "24", "-sc_threshold", "0",
-                "-c:a", "ac3", "-b:a", "192k",
+                "-t", "5.0", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+                "-g", "12", "-bf", "0", "-c:a", "ac3", "-b:a", "192k",
                 str(src_strip),
             ],
             check=True,
         )
         raw = bytearray(src_strip.read_bytes())
-        nsm = self.tmp / "strip_av_640x360.nsm"
+        nsm = self.tmp / "strip_av_720p_x264.nsm"
         nsm.write_bytes(make_harr_nsm(bytes(raw), "mkv", enc_len=min(4096, len(raw) // 2)))
-        out = self.tmp / "strip_av_out.mkv"
+        out = self.tmp / "strip_av_720p_out.mkv"
         m, v = recover_and_verify_file(str(nsm), str(out), parse_harr_footer_file(nsm))
         self.assertTrue(v["ok"], v)
 
