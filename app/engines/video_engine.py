@@ -2601,7 +2601,7 @@ def _solve_h264_avcc_from_samples(
         batch_args = [
             (hdr, mode, iq)
             for hdr in hdr_cands[:6]
-            for mode in prof_modes[:3]
+            for mode in prof_modes
             for iq in all_qps[:24]
             if (hdr, mode, iq, w_init) not in tested
         ]

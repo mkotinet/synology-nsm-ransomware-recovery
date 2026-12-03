@@ -492,9 +492,11 @@ class TestV230ForensicsAndEngines(unittest.TestCase):
             ],
             check=True,
         )
-        raw = bytearray(src_strip.read_bytes())
+        raw = src_strip.read_bytes()
+        c0_off = raw.find(b"\x1f\x43\xb6\x75")
+        self.assertGreater(c0_off, 0)
         nsm = self.tmp / "strip_av_720p_x264.nsm"
-        nsm.write_bytes(make_harr_nsm(bytes(raw), "mkv", enc_len=min(4096, len(raw) // 2)))
+        nsm.write_bytes(make_harr_nsm((b"\x00" * 4096) + raw[c0_off:], "mkv", enc_len=4096))
         out = self.tmp / "strip_av_720p_out.mkv"
         m, v = recover_and_verify_file(str(nsm), str(out), parse_harr_footer_file(nsm))
         self.assertTrue(v["ok"], v)
