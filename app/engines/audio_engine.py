@@ -154,7 +154,7 @@ def _flac_crc8(data: bytes) -> int:
     return crc
 
 
-def _parse_flac_frame_header(buf: bytes, off: int) -> dict | None:
+def _parse_flac_frame_header(buf: bytes, off: int, allow_bps0: bool = False) -> dict | None:
     """Parse and CRC-8 validate a FLAC frame header at buf[off]."""
     n = len(buf)
     if off + 6 > n:
@@ -166,11 +166,16 @@ def _parse_flac_frame_header(buf: bytes, off: int) -> dict | None:
     sr_code = b2 & 0x0F
     ch_assign = b3 >> 4
     bps_code = (b3 >> 1) & 0x07
-    if bs_code == 0 or sr_code in (0, 15) or ch_assign >= 11 or bps_code not in _FLAC_BPS_TABLE:
+    if bs_code == 0 or sr_code in (0, 15) or ch_assign >= 11:
+        return None
+    if bps_code in _FLAC_BPS_TABLE:
+        bps = _FLAC_BPS_TABLE[bps_code]
+    elif allow_bps0 and bps_code == 0:
+        bps = 24
+    else:
         return None
 
     channels = (ch_assign + 1) if ch_assign <= 7 else 2
-    bps = _FLAC_BPS_TABLE[bps_code]
 
     # UTF-8 coded frame or sample number at off + 4
     pos = off + 4
@@ -283,43 +288,46 @@ def _recover_flac(
             pos = 0
             best_single: tuple[int, dict] | None = None
             n = len(probe)
-            while pos + 6 < n:
-                _check_cancel(cancel_check)
-                idx = probe.find(b"\xff", pos)
-                if idx == -1 or idx + 6 >= n:
+            for pass_bps0 in (False, True):
+                if sync_abs != -1:
                     break
-                if (probe[idx + 1] & 0xFE) == 0xF8:
-                    info = _parse_flac_frame_header(probe, idx)
-                    if info:
-                        if best_single is None:
-                            best_single = (idx, info)
-                        # Confirm a consecutive valid CRC-8 FLAC frame with matching stream parameters
-                        confirmed = False
-                        nxt = idx + 16
-                        limit = min(n - 6, idx + 131072)
-                        while nxt < limit:
-                            j = probe.find(b"\xff", nxt, limit)
-                            if j == -1:
-                                break
-                            if (probe[j + 1] & 0xFE) == 0xF8:
-                                info2 = _parse_flac_frame_header(probe, j)
-                                if (
-                                    info2
-                                    and info2["sample_rate"] == info["sample_rate"]
-                                    and info2["channels"] == info["channels"]
-                                    and info2["bits_per_sample"] == info["bits_per_sample"]
-                                ):
-                                    confirmed = True
+                pos = 0
+                while pos + 6 < n:
+                    _check_cancel(cancel_check)
+                    idx = probe.find(b"\xff", pos)
+                    if idx == -1 or idx + 6 >= n:
+                        break
+                    if (probe[idx + 1] & 0xFE) == 0xF8:
+                        info = _parse_flac_frame_header(probe, idx, allow_bps0=pass_bps0)
+                        if info:
+                            if best_single is None:
+                                best_single = (idx, info)
+                            confirmed = False
+                            nxt = idx + 16
+                            limit = min(n - 6, idx + 131072)
+                            while nxt < limit:
+                                j = probe.find(b"\xff", nxt, limit)
+                                if j == -1:
                                     break
-                            nxt = j + 1
-                        if confirmed:
-                            sync_abs = enc_len + idx
-                            synth_hdr = _build_flac_streaminfo_header(
-                                info["block_size"], info["sample_rate"], info["channels"], info["bits_per_sample"]
-                            )
-                            tag_desc = f"flac_streaminfo({info['sample_rate']}Hz/{info['channels']}ch/{info['bits_per_sample']}bit)"
-                            break
-                pos = idx + 1
+                                if (probe[j + 1] & 0xFE) == 0xF8:
+                                    info2 = _parse_flac_frame_header(probe, j, allow_bps0=pass_bps0)
+                                    if (
+                                        info2
+                                        and info2["sample_rate"] == info["sample_rate"]
+                                        and info2["channels"] == info["channels"]
+                                        and info2["bits_per_sample"] == info["bits_per_sample"]
+                                    ):
+                                        confirmed = True
+                                        break
+                                nxt = j + 1
+                            if confirmed:
+                                sync_abs = enc_len + idx
+                                synth_hdr = _build_flac_streaminfo_header(
+                                    info["block_size"], info["sample_rate"], info["channels"], info["bits_per_sample"]
+                                )
+                                tag_desc = f"flac_streaminfo({info['sample_rate']}Hz/{info['channels']}ch/{info['bits_per_sample']}bit)"
+                                break
+                    pos = idx + 1
 
             if sync_abs == -1 and best_single is not None:
                 idx, info = best_single

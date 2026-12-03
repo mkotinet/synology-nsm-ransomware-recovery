@@ -466,13 +466,13 @@ class TestV230ForensicsAndEngines(unittest.TestCase):
                 "ffmpeg", "-y", "-v", "error",
                 "-f", "lavfi", "-i", "testsrc=size=320x240:rate=24",
                 "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000",
-                "-t", "2.0", "-c:v", "libx264", "-g", "24", "-c:a", "ac3", "-b:a", "192k",
+                "-t", "3.0", "-c:v", "libx264", "-g", "24", "-c:a", "ac3", "-b:a", "192k",
                 str(src_strip),
             ],
             check=True,
         )
         raw = bytearray(src_strip.read_bytes())
-        # Corrupt only first 4096B (keep Clusters past 4096B intact!) and verify recovery
+        # Corrupt first 4096B (Clusters past 4096B intact)
         nsm = self.tmp / "strip_av.nsm"
         nsm.write_bytes(make_harr_nsm(bytes(raw), "mkv", enc_len=min(4096, len(raw) // 2)))
         out = self.tmp / "strip_av_out.mkv"
@@ -748,7 +748,7 @@ class TestV230ForensicsAndEngines(unittest.TestCase):
             [
                 "ffmpeg", "-y", "-v", "error",
                 "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=96000",
-                "-t", "2.0", "-ac", "2", "-sample_fmt", "s32", "-c:a", "flac",
+                "-t", "3.0", "-ac", "2", "-sample_fmt", "s32", "-bits_per_raw_sample", "24", "-c:a", "flac",
                 str(src_flac),
             ],
             check=True,
