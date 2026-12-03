@@ -45,7 +45,7 @@
     return `${(n / Math.pow(1024, idx)).toFixed(idx >= 2 ? 2 : 0)} ${units[idx]}`;
   }
 
-  const CLIENT_VERSION = document.querySelector('meta[name="app-version"]')?.getAttribute('content') || '2.3.0';
+  const CLIENT_VERSION = document.querySelector('meta[name="app-version"]')?.getAttribute('content') || '2.3.1';
   const PAGE_SIZE = 100;
   const $ = (id) => document.getElementById(id);
 
@@ -520,15 +520,51 @@
     if (!sc) return showToast('먼저 스캔을 실행해 주세요.');
     const mode = $(sourceType === 'nas' ? 'nasModeSelect' : 'gdriveModeSelect').value;
     const cleanup = $(sourceType === 'nas' ? 'nasCleanupSelect' : 'gdriveCleanupSelect').value;
+    const btnAll = $(sourceType === 'nas' ? 'btnNasRecoverAll' : 'btnGdriveRecoverAll');
+    const btnSel = $(sourceType === 'nas' ? 'btnNasRecoverSelected' : 'btnGdriveRecoverSelected');
+    const activeBtn = onlySelected ? btnSel : btnAll;
+    const origBtnText = activeBtn ? activeBtn.textContent : '';
 
     let selectedPaths = null;
+    let selectedIndices = null;
+    let effectiveOnlyRec = !onlySelected;
+    const activeCat = sourceType === 'nas' ? state.nasFilterCat : state.gdriveFilterCat;
+    let incCats = !onlySelected && activeCat !== 'all' ? [activeCat] : null;
+
     if (onlySelected) {
       const selSet = sourceType === 'nas' ? state.nasSelectedSet : state.gdriveSelectedSet;
-      selectedPaths = Array.from(selSet);
-      if (selectedPaths.length === 0) return showToast('선택된 파일이 없습니다.');
+      if (selSet.size === 0) return showToast('선택된 파일이 없습니다.');
+      const allItems = sc.items || [];
+      const keyFn = sourceType === 'nas' ? (it) => it.path : (it) => it.file_id;
+      let recCount = 0;
+      let allRecMatched = true;
+      for (let i = 0; i < allItems.length; i++) {
+        const it = allItems[i];
+        const k = keyFn(it);
+        const isRec = !!it.harr?.recoverable;
+        if (isRec) recCount++;
+        if (isRec !== selSet.has(k)) {
+          allRecMatched = false;
+        }
+      }
+      if (allRecMatched && recCount === selSet.size) {
+        // All recoverable items selected -> send tiny server-side filter instead of 3MB+ paths payload
+        effectiveOnlyRec = true;
+        incCats = null;
+      } else if (selSet.size > 500 && allItems.length > 0) {
+        // Compact integer index array (avoids Nginx 413 Request Entity Too Large on large selections)
+        selectedIndices = [];
+        for (let i = 0; i < allItems.length; i++) {
+          if (selSet.has(keyFn(allItems[i]))) selectedIndices.push(i);
+        }
+      } else {
+        selectedPaths = Array.from(selSet);
+      }
     }
 
-    const activeCat = sourceType === 'nas' ? state.nasFilterCat : state.gdriveFilterCat;
+    if (btnAll) btnAll.disabled = true;
+    if (btnSel) btnSel.disabled = true;
+    if (activeBtn) activeBtn.textContent = '⏳ 복구 작업 등록 중...';
     try {
       const res = await apiFetch('/api/recover/start', {
         method: 'POST',
@@ -540,8 +576,9 @@
           mode,
           cleanup_mode: cleanup,
           selected_paths: selectedPaths,
-          include_categories: !onlySelected && activeCat !== 'all' ? [activeCat] : null,
-          only_recoverable: !onlySelected,
+          selected_indices: selectedIndices,
+          include_categories: incCats,
+          only_recoverable: effectiveOnlyRec,
         },
       });
       const skipTxt = res.skipped_already_done > 0 ? ` · 기완료 ${res.skipped_already_done}개 제외` : '';
@@ -549,6 +586,10 @@
       refreshStatus();
     } catch (e) {
       showToast(`❌ 작업 등록 실패: ${e.message}`);
+    } finally {
+      if (btnAll) btnAll.disabled = false;
+      if (btnSel) btnSel.disabled = false;
+      if (activeBtn && origBtnText) activeBtn.textContent = origBtnText;
     }
   }
 

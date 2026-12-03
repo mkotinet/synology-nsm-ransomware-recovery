@@ -353,6 +353,42 @@ class TestServerAndAuth(unittest.TestCase):
         self.assertEqual(gd._get_access_token(force_refresh=False), "tok123")
         self.assertIsNotNone(gd._get_session())
 
+    def test_large_selection_indices_and_fast_enqueue_past_500_items(self):
+        tok = self.client.post(
+            "/api/auth/login",
+            json={"username": "mvkotinet", "password": os.environ.get("ADMIN_PIN", "danmin2026")},
+        ).json()["token"]
+        hdrs = {"Authorization": f"Bearer {tok}"}
+        bulk_items = [
+            {
+                "source_type": "nas",
+                "path": f"/volume1/bulk/f_{i}.mp4.nsm",
+                "name": f"f_{i}.mp4.nsm",
+                "size": 10000,
+                "harr": {"recoverable": True, "category": "video", "orig_ext": ".mp4"},
+            }
+            for i in range(600)
+        ]
+        self.db.create_scan("scan_bulk_600", "nas", "/volume1/bulk")
+        self.db.finish_scan("scan_bulk_600", "completed", 600, 6000000, 600, 0, summary={}, items=bulk_items)
+
+        from unittest.mock import patch
+        with patch.object(self.worker, "enqueue_recovery_job", return_value="job_bulk_1") as mock_enq:
+            r = self.client.post(
+                "/api/recover/start",
+                headers=hdrs,
+                json={
+                    "source_type": "nas",
+                    "scan_id": "scan_bulk_600",
+                    "target": "/volume1/bulk",
+                    "selected_indices": list(range(550)),
+                    "only_recoverable": False,
+                },
+            )
+            self.assertEqual(r.status_code, 200, r.text)
+            self.assertEqual(r.json()["queued_items"], 550)
+            self.assertEqual(len(mock_enq.call_args[0][2]), 550)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -71,6 +71,7 @@ class RecoverStartRequest(BaseModel):
     mode: str = Field(default="recover_promote", pattern="^(recover_promote|recover_only)$")
     cleanup_mode: str = Field(default="delete", pattern="^(delete|quarantine|trash|keep)$")
     selected_paths: Optional[list[str]] = None
+    selected_indices: Optional[list[int]] = None
     include_categories: Optional[list[str]] = None
     only_recoverable: bool = True
 
@@ -357,7 +358,10 @@ def create_app(
         else:
             raise HTTPException(status_code=400, detail="scan_id 또는 NAS target 경로가 필요합니다.")
 
-        if body.selected_paths:
+        if body.selected_indices is not None:
+            idx_set = {i for i in body.selected_indices if 0 <= i < len(items)}
+            items = [items[i] for i in sorted(idx_set)]
+        elif body.selected_paths:
             sel = set(body.selected_paths)
             items = [it for it in items if it.get("path") in sel or it.get("file_id") in sel]
         elif body.only_recoverable:
@@ -368,7 +372,7 @@ def create_app(
             items = [it for it in items if (it.get("harr") or {}).get("category") in cats]
 
         skipped_already_done = 0
-        if body.source_type == "nas":
+        if body.source_type == "nas" and len(items) <= 500:
             existing_items = []
             for it in items:
                 if resolve_nas_path(it.get("path", "")).is_file():
