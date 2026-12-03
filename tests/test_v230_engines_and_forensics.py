@@ -447,9 +447,10 @@ class TestV230ForensicsAndEngines(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "ffmpeg required")
     def test_mkv_e2e_header_stripping_and_aac_probe_partial_fallback(self):
-        from app.engines.video_engine import _build_mkv_aux_track_entry, _probe_mkv_aac_config
+        from app.engines.video_engine import _parse_ebml_elem, _probe_mkv_aac_config, _read_vint, _unwrap_mkv_first_frame
 
-        src_aac = self.tmp / "aac_51.mkv"
+        # 1) Probe real AAC packets extracted from an MKV Cluster (44.1kHz mono)
+        src_aac = self.tmp / "aac_mono.mkv"
         subprocess.run(
             [
                 "ffmpeg", "-y", "-v", "error",
@@ -459,21 +460,40 @@ class TestV230ForensicsAndEngines(unittest.TestCase):
             ],
             check=True,
         )
-        # Extract one AAC frame packet from MKV SimpleBlock via ffmpeg? Better: test _probe_mkv_aac_config helper directly if we extract cluster samples
-        src_strip = self.tmp / "strip_av.mkv"
+        aac_raw = src_aac.read_bytes()
+        cl_off = aac_raw.find(b"\x1f\x43\xb6\x75")
+        self.assertNotEqual(cl_off, -1)
+        el = _parse_ebml_elem(aac_raw, cl_off, len(aac_raw))
+        aac_samples = []
+        cp = el[3]
+        while cp + 4 < el[4] and len(aac_samples) < 6:
+            cel = _parse_ebml_elem(aac_raw, cp, el[4])
+            if not cel or cel[4] <= cp:
+                break
+            if cel[0] == 0xA3 and cel[3] + 4 < cel[4]:
+                _, tw = _read_vint(aac_raw, cel[3])
+                flags = aac_raw[cel[3] + tw + 2]
+                aac_samples.append(_unwrap_mkv_first_frame(aac_raw[cel[3] + tw + 3:cel[4]], flags))
+            cp = cel[4]
+        self.assertGreaterEqual(len(aac_samples), 2)
+        probed_cfg = _probe_mkv_aac_config(1, aac_samples, str(self.tmp))
+        self.assertGreaterEqual(len(probed_cfg), 2)
+
+        # 2) Recover 640x360 MKV with destroyed EBML header & first cluster (past 4096B)
+        src_strip = self.tmp / "strip_av_640x360.mkv"
         subprocess.run(
             [
                 "ffmpeg", "-y", "-v", "error",
-                "-f", "lavfi", "-i", "testsrc=size=320x240:rate=24",
+                "-f", "lavfi", "-i", "testsrc=size=640x360:rate=24",
                 "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000",
-                "-t", "3.0", "-c:v", "libx264", "-g", "24", "-c:a", "ac3", "-b:a", "192k",
+                "-t", "4.0", "-c:v", "libx264", "-g", "24", "-keyint_min", "24", "-sc_threshold", "0",
+                "-c:a", "ac3", "-b:a", "192k",
                 str(src_strip),
             ],
             check=True,
         )
         raw = bytearray(src_strip.read_bytes())
-        # Corrupt first 4096B (Clusters past 4096B intact)
-        nsm = self.tmp / "strip_av.nsm"
+        nsm = self.tmp / "strip_av_640x360.nsm"
         nsm.write_bytes(make_harr_nsm(bytes(raw), "mkv", enc_len=min(4096, len(raw) // 2)))
         out = self.tmp / "strip_av_out.mkv"
         m, v = recover_and_verify_file(str(nsm), str(out), parse_harr_footer_file(nsm))

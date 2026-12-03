@@ -42,6 +42,29 @@ from app.harr import (
 )
 
 
+def _get_remote_or_fuse_mount_paths() -> set[str]:
+    """Read /proc/self/mountinfo (Linux) to find FUSE/rclone/network mount paths to never traverse."""
+    mounts: set[str] = set()
+    try:
+        with open("/proc/self/mountinfo", "r", encoding="utf-8", errors="ignore") as f:
+            for line in f:
+                parts = line.split(" - ", 1)
+                if len(parts) != 2:
+                    continue
+                left = parts[0].split()
+                right = parts[1].split()
+                if len(left) < 5 or not right:
+                    continue
+                mp = left[4].replace("\\040", " ")
+                fstype = right[0].lower()
+                if fstype.startswith("fuse") or fstype in ("cifs", "nfs", "nfs4", "smb3", "davfs", "sshfs"):
+                    mounts.add(os.path.realpath(mp))
+                    mounts.add(os.path.abspath(mp))
+    except OSError:
+        pass
+    return mounts
+
+
 class RecoveryWorker:
     """Thread-backed background execution queue for NAS & Google Drive scans and recovery jobs."""
 
@@ -196,16 +219,18 @@ class RecoveryWorker:
         scanned_dirs = 0
         skipped_mounts: list[str] = []
         last_prog_ts = time.time()
-        try:
-            root_dev = os.stat(target, follow_symlinks=False).st_dev
-        except OSError:
-            root_dev = None
+        remote_mounts = _get_remote_or_fuse_mount_paths()
+        is_vol_root = disp_target in ("/volume1", "/volume2")
         stack = [target]
 
         try:
             while stack and len(items) < max_items:
                 cur = stack.pop()
                 scanned_dirs += 1
+                try:
+                    cur_dev = os.stat(cur, follow_symlinks=False).st_dev
+                except OSError:
+                    cur_dev = None
                 try:
                     with os.scandir(cur) as it:
                         entries = sorted(it, key=lambda e: e.name)
@@ -217,13 +242,20 @@ class RecoveryWorker:
                     if ent.is_dir(follow_symlinks=False):
                         if should_skip_nas_dir(ent.name, ent.path):
                             continue
-                        if root_dev is not None:
-                            try:
-                                if os.stat(ent.path, follow_symlinks=False).st_dev != root_dev:
+                        try:
+                            real_p = os.path.realpath(ent.path)
+                            abs_p = os.path.abspath(ent.path)
+                            if real_p in remote_mounts or abs_p in remote_mounts:
+                                skipped_mounts.append(to_display_nas_path(Path(ent.path)))
+                                continue
+                            # Synology BTRFS shared folders directly under /volume1 or /volume2 have unique subvolume st_dev;
+                            # inside any share (cur != target or non-volume-root), any st_dev change indicates an external mount.
+                            if cur_dev is not None and not (is_vol_root and cur == target):
+                                if os.stat(ent.path, follow_symlinks=False).st_dev != cur_dev:
                                     skipped_mounts.append(to_display_nas_path(Path(ent.path)))
                                     continue
-                            except OSError:
-                                continue
+                        except OSError:
+                            continue
                         sub_dirs.append(Path(ent.path))
                     elif ent.is_file(follow_symlinks=False):
                         if ent.name in RANSOM_NOTES_NAMES:
