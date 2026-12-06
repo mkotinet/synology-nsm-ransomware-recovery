@@ -1943,26 +1943,132 @@ def _parse_aac_asc_info(cfg: bytes) -> tuple[int, int]:
     return sr, (ch if 1 <= ch <= 8 else 2)
 
 
+def _extract_sibling_mkv_track_configs(src_path: str) -> dict:
+    """Scan intact sibling .mkv files in the same folder for exact video CodecPrivate (hvcC/avcC) and A_AAC configs."""
+    out: dict = {"video": [], "aac": []}
+    try:
+        parent = Path(src_path).parent
+        if not parent.is_dir():
+            return out
+        siblings = [
+            ent for ent in sorted(parent.iterdir())
+            if ent.is_file() and ent.suffix.lower() == ".mkv" and ent.stat().st_size > 65536
+        ][:6]
+    except Exception:
+        return out
+
+    seen_v: set[bytes] = set()
+    seen_a: set[bytes] = set()
+    for sib in siblings:
+        try:
+            with open(sib, "rb") as f:
+                buf = f.read(min(262144, sib.stat().st_size))
+        except OSError:
+            continue
+        t_idx = buf.find(b"\x16\x54\xae\x6b")
+        if t_idx == -1:
+            continue
+        try:
+            _, tracks_data, _ = _parse_ebml_elem(buf, t_idx)
+        except Exception:
+            continue
+        pos = 0
+        while pos < len(tracks_data):
+            try:
+                eid, edata, nxt = _parse_ebml_elem(tracks_data, pos)
+            except Exception:
+                break
+            pos = nxt
+            if eid != 0xAE:  # TrackEntry
+                continue
+            codec_id = ""
+            c_priv = None
+            pw, ph = 1920, 1080
+            ep = 0
+            while ep < len(edata):
+                try:
+                    ceid, cdata, cnxt = _parse_ebml_elem(edata, ep)
+                except Exception:
+                    break
+                ep = cnxt
+                if ceid == 0x86:
+                    codec_id = cdata.decode("ascii", errors="ignore").strip("\x00")
+                elif ceid == 0x63A2:
+                    c_priv = cdata
+                elif ceid == 0xE0:  # Video
+                    vp = 0
+                    while vp < len(cdata):
+                        try:
+                            veid, vdata, vnxt = _parse_ebml_elem(cdata, vp)
+                        except Exception:
+                            break
+                        vp = vnxt
+                        if veid == 0xB0 and vdata:
+                            pw = int.from_bytes(vdata, "big")
+                        elif veid == 0xBA and vdata:
+                            ph = int.from_bytes(vdata, "big")
+            if c_priv and codec_id in ("V_MPEGH/ISO/HEVC", "V_MPEG4/ISO/AVC"):
+                if c_priv not in seen_v:
+                    seen_v.add(c_priv)
+                    is_hevc = codec_id == "V_MPEGH/ISO/HEVC"
+                    box_tag = b"hvcC" if is_hevc else b"avcC"
+                    c_box = struct.pack(">I4s", 8 + len(c_priv), box_tag) + c_priv
+                    out["video"].append((c_box, pw, ph, is_hevc))
+            elif c_priv and codec_id == "A_AAC":
+                if c_priv not in seen_a:
+                    seen_a.add(c_priv)
+                    out["aac"].append(c_priv)
+    return out
+
+
 def _probe_mkv_aac_config(
     tno: int,
     samples: list[bytes],
     tmp_dir: str,
     cancel_check: Callable[[], bool] | None = None,
+    filename_hint: str = "",
+    sibling_aac_privs: list[bytes] | None = None,
 ) -> bytes:
     """Probe common AAC AudioSpecificConfig values against mini single-track MKV via ffmpeg."""
     if not shutil.which("ffmpeg") or not samples or tno >= 0x3FFF:
-        return b"\x11\x90"
-    candidates = [
-        b"\x11\x90",  # 48kHz stereo LC
-        b"\x12\x10",  # 44.1kHz stereo LC
-        b"\x11\xb0",  # 48kHz 5.1 LC
-        b"\x12\x30",  # 44.1kHz 5.1 LC
-        b"\x11\x88",  # 48kHz mono LC
-        b"\x12\x08",  # 44.1kHz mono LC
-        b"\x13\x10",  # 24kHz stereo
-        b"\x13\x90",  # 22.05kHz stereo
-        b"\x2b\x92\x08\x00",  # HE-AAC 24->48kHz stereo
-    ]
+        return (sibling_aac_privs[0] if sibling_aac_privs else b"\x11\x90")
+
+    low_fn = (filename_hint or "").lower()
+    prefer_51 = any(k in low_fn for k in ("6ch", "5.1", "5ch", "6.0"))
+    base_cands = (
+        [
+            b"\x11\xb0",  # 48kHz 5.1 LC
+            b"\x12\x30",  # 44.1kHz 5.1 LC
+            b"\x13\x30",  # 24kHz 5.1 LC/HE-AAC
+            b"\x2b\xb2\x08\x00",  # HE-AAC 24->48kHz 5.1
+            b"\x11\x90",  # 48kHz stereo LC
+            b"\x12\x10",  # 44.1kHz stereo LC
+            b"\x2b\x92\x08\x00",  # HE-AAC 24->48kHz stereo
+            b"\x11\x88",  # 48kHz mono LC
+            b"\x12\x08",  # 44.1kHz mono LC
+            b"\x13\x10",  # 24kHz stereo
+            b"\x13\x90",  # 22.05kHz stereo
+        ]
+        if prefer_51
+        else [
+            b"\x11\x90",  # 48kHz stereo LC
+            b"\x12\x10",  # 44.1kHz stereo LC
+            b"\x11\xb0",  # 48kHz 5.1 LC
+            b"\x12\x30",  # 44.1kHz 5.1 LC
+            b"\x13\x30",  # 24kHz 5.1 LC/HE-AAC
+            b"\x2b\x92\x08\x00",  # HE-AAC 24->48kHz stereo
+            b"\x2b\xb2\x08\x00",  # HE-AAC 24->48kHz 5.1
+            b"\x11\x88",  # 48kHz mono LC
+            b"\x12\x08",  # 44.1kHz mono LC
+            b"\x13\x10",  # 24kHz stereo
+            b"\x13\x90",  # 22.05kHz stereo
+        ]
+    )
+    candidates: list[bytes] = []
+    for c in (sibling_aac_privs or []) + base_cands:
+        if c and c not in candidates:
+            candidates.append(c)
+
     ebml = _mkv_elem(
         "1a45dfa3",
         _mkv_uint("4286", 1) + _mkv_uint("42f7", 1) + _mkv_uint("42f2", 4)
@@ -1972,9 +2078,11 @@ def _probe_mkv_aac_config(
     info = _mkv_elem("1549a966", _mkv_uint("2ad7b1", 1000000) + _mkv_str("4d80", "libebml") + _mkv_str("5741", "nsm-probe"))
     seg_hdr = bytes.fromhex("1853806701ffffffffffffff")
     tno_vint = bytes([0x80 | tno]) if tno < 0x7F else bytes([0x40 | (tno >> 8), tno & 0xFF])
+    # Sample up to 24 frames (including non-silent/larger frames) so 5.1ch CPE elements are exercised
+    picked = sorted(samples[:64], key=len, reverse=True)[:24]
     blocks = b"".join(
         _mkv_elem("a3", tno_vint + struct.pack(">h", i * 21) + b"\x80" + s)
-        for i, s in enumerate(samples[:6]) if s
+        for i, s in enumerate(picked) if s
     )
     if not blocks:
         return b"\x11\x90"
@@ -2985,6 +3093,7 @@ def _recover_mkv_dynamic(
         tmp_dir = os.path.dirname(tmp_out) or "/tmp"
         aux_aac_privs: dict[int, bytes] = {}
         audio_track_count = 0
+        sibling_mkv = _extract_sibling_mkv_track_configs(src_path)
         for tno in sorted(track_samples.keys()):
             if tno == video_tno:
                 continue
@@ -2992,7 +3101,14 @@ def _recover_mkv_dynamic(
             if probe_aux and b"\x83\x81\x02" in probe_aux:
                 audio_track_count += 1
             if probe_aux and b"A_AAC" in probe_aux:
-                aux_aac_privs[tno] = _probe_mkv_aac_config(tno, track_samples[tno], tmp_dir, cancel_check=cancel_check)
+                aux_aac_privs[tno] = _probe_mkv_aac_config(
+                    tno,
+                    track_samples[tno],
+                    tmp_dir,
+                    cancel_check=cancel_check,
+                    filename_hint=fname,
+                    sibling_aac_privs=sibling_mkv.get("aac"),
+                )
 
         ebml = _mkv_elem(
             "1a45dfa3",
@@ -3035,7 +3151,7 @@ def _recover_mkv_dynamic(
             mkv_samples_raw = (kf_for_vid + track_samples[video_tno])[:4]
             mkv_samples = [(video_strip + s) if video_strip else s for s in mkv_samples_raw]
             probe_blob = b"".join(mkv_samples)
-            cands = _synthesize_codec_candidates(
+            cands = list(sibling_mkv.get("video") or []) + _synthesize_codec_candidates(
                 probe_blob,
                 is_hevc=(codec_kind == "hevc"),
                 filename_hint=fname,

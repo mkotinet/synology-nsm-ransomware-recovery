@@ -35,9 +35,9 @@ services:
       - -c
       - |
         set -e
-        if ! command -v ffmpeg >/dev/null 2>&1 || ! command -v git >/dev/null 2>&1 || ! command -v curl >/dev/null 2>&1 || ! command -v 7z >/dev/null 2>&1; then
+        if ! command -v ffmpeg >/dev/null 2>&1 || ! command -v git >/dev/null 2>&1 || ! command -v curl >/dev/null 2>&1 || ! command -v 7z >/dev/null 2>&1 || ! command -v xorriso >/dev/null 2>&1; then
           apt-get update
-          apt-get install -y --no-install-recommends git curl unzip ca-certificates ffmpeg p7zip-full
+          apt-get install -y --no-install-recommends git curl unzip ca-certificates ffmpeg p7zip-full xorriso
           rm -rf /var/lib/apt/lists/*
         fi
         if [ ! -x /usr/local/bin/rclone ]; then

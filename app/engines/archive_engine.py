@@ -437,6 +437,129 @@ def _write_raw_zip_entries(
         ))
 
 
+def _reconstruct_7z_via_eof_header(
+    src_nsm_path: str,
+    out_path: str,
+    orig_size: int,
+    enc_len: int,
+    cancel_check: Callable[[], bool] | None = None,
+) -> tuple[str, dict] | None:
+    """Reconstruct 32-byte 7z SignatureHeader from intact EOF EncodedHeader (0x17 0x06) or Header (0x01 0x04)."""
+    import re
+    import tempfile
+
+    seven_z = shutil.which("7z")
+    if not seven_z or orig_size <= enc_len + 64:
+        return None
+
+    tail_len = min(512 * 1024, orig_size - enc_len)
+    tail_base = orig_size - tail_len
+    with open(src_nsm_path, "rb") as src:
+        src.seek(tail_base)
+        eof_buf = src.read(tail_len)
+
+    # Search backwards for 7z EncodedHeader (0x17 0x06) or raw Header (0x01 0x04)
+    cands: list[int] = []
+    for i in range(len(eof_buf) - 2, -1, -1):
+        b0, b1 = eof_buf[i], eof_buf[i + 1]
+        if (b0 == 0x17 and b1 == 0x06) or (b0 == 0x01 and b1 == 0x04):
+            cands.append(i)
+            if len(cands) >= 12:
+                break
+
+    if not cands:
+        return None
+
+    staging_parent = os.path.dirname(os.path.abspath(out_path)) or None
+    for cand in cands:
+        _check_cancel(cancel_check)
+        hdr_off = tail_base + cand
+        nh_bytes = eof_buf[cand:]
+        if len(nh_bytes) < 8:
+            continue
+        nh_crc = zlib.crc32(nh_bytes) & 0xFFFFFFFF
+        rel_off = hdr_off - 32
+        sig_body = struct.pack("<QQI", rel_off, len(nh_bytes), nh_crc)
+        start_crc = zlib.crc32(sig_body) & 0xFFFFFFFF
+        sig_hdr = b"7z\xbc\xaf\x27\x1c\x00\x04" + struct.pack("<I", start_crc) + sig_body
+
+        with tempfile.TemporaryDirectory(prefix="nsm_7z_hdr_", dir=staging_parent) as work_dir:
+            rebuilt_7z = os.path.join(work_dir, "rebuilt.7z")
+            with open(src_nsm_path, "rb") as src, open(rebuilt_7z, "wb") as dst:
+                dst.write(sig_hdr)
+                dst.write(b"\x00" * max(0, enc_len - 32))
+                src.seek(enc_len)
+                rem = orig_size - enc_len
+                while rem > 0:
+                    _check_cancel(cancel_check)
+                    ch = src.read(min(4 * 1024 * 1024, rem))
+                    if not ch:
+                        break
+                    dst.write(ch)
+                    rem -= len(ch)
+
+            rl = subprocess.run([seven_z, "l", "-slt", rebuilt_7z], capture_output=True, text=True, timeout=60)
+            if rl.returncode != 0:
+                continue
+
+            member_paths = [
+                m.group(1).strip()
+                for m in re.finditer(r"^Path = (.+)$", rl.stdout, flags=re.MULTILINE)
+            ]
+            # First Path= is the archive itself
+            member_paths = [p for p in member_paths[1:] if p]
+            if not member_paths:
+                continue
+
+            # Run 7z t to identify which members pass CRC cleanly (non-solid or 2nd+ solid block!)
+            rt = subprocess.run([seven_z, "t", "-y", rebuilt_7z], capture_output=True, text=True, timeout=300)
+            bad_members = set(
+                m.group(1).strip()
+                for m in re.finditer(r"ERROR: (?:Data Error|CRC Failed|Headers Error)\s*:\s*(.+)$", rt.stdout + "\n" + rt.stderr, flags=re.MULTILINE)
+            )
+            good_members = [m for m in member_paths if m not in bad_members]
+
+            if rt.returncode == 0:
+                shutil.copy2(rebuilt_7z, out_path)
+                return f"7z_eof_header_full({len(member_paths)})", {
+                    "ok": True,
+                    "kept": len(member_paths),
+                    "total": len(member_paths),
+                    "detail": f"7z SignatureHeader rebuilt from EOF (all {len(member_paths)} members CRC OK)",
+                }
+
+            if good_members:
+                xdir = os.path.join(work_dir, "extracted")
+                os.makedirs(xdir, exist_ok=True)
+                subprocess.run([seven_z, "x", "-y", f"-o{xdir}", rebuilt_7z], capture_output=True, text=True, timeout=600)
+                # Remove known corrupted members before repacking
+                for bm in bad_members:
+                    bp = Path(xdir) / bm
+                    if bp.is_file():
+                        try:
+                            bp.unlink()
+                        except OSError:
+                            pass
+                surviving = [p for p in Path(xdir).rglob("*") if p.is_file() and p.stat().st_size > 0]
+                if surviving:
+                    ar = subprocess.run([seven_z, "a", "-y", out_path, "."], cwd=xdir, capture_output=True, text=True, timeout=600)
+                    if ar.returncode == 0 and os.path.isfile(out_path):
+                        vt = subprocess.run([seven_z, "t", "-y", out_path], capture_output=True, text=True, timeout=180)
+                        if vt.returncode == 0:
+                            return f"7z_eof_header_partial({len(surviving)}/{len(member_paths)})", {
+                                "ok": True,
+                                "kept": len(surviving),
+                                "total": len(member_paths),
+                                "detail": f"7z EOF header rebuilt & salvaged {len(surviving)}/{len(member_paths)} intact non-solid members",
+                            }
+
+            preview = ", ".join(member_paths[:6]) + (" ..." if len(member_paths) > 6 else "")
+            raise UnrecoverableFormatError(
+                f".7z 단일 솔리드 블록 선두({enc_len}B) 암호화로 데이터 손상 — 말단 헤더로 내부 목록 {len(member_paths)}개 확인: {preview}"
+            )
+    return None
+
+
 def _recover_7z_or_rar_archive(
     src_nsm_path: str,
     out_path: str,
@@ -445,7 +568,7 @@ def _recover_7z_or_rar_archive(
     ext: str,
     cancel_check: Callable[[], bool] | None = None,
 ) -> tuple[str, dict]:
-    """Handle .7z and .rar archives: carve surviving archive past enc_len or fail clearly if header locked."""
+    """Handle .7z and .rar archives: carve surviving archive past enc_len, rebuild 7z EOF header, or fail clearly."""
     import tempfile
 
     _check_cancel(cancel_check)
@@ -481,6 +604,11 @@ def _recover_7z_or_rar_archive(
                 "total": 1,
                 "detail": f"Archive OK ({ext} signature carved at {sig_off})",
             }
+
+    if ext == ".7z":
+        res7 = _reconstruct_7z_via_eof_header(src_nsm_path, out_path, orig_size, enc_len, cancel_check=cancel_check)
+        if res7 is not None:
+            return res7
 
     # Try salvaging partial members if 7z CLI can extract unencrypted files
     if shutil.which("7z"):
@@ -602,6 +730,47 @@ def recover_and_verify_archive(
             raise UnrecoverableFormatError(
                 f"암호화 구간(enc_len={enc_len}) 이후 온전한 아카이브 멤버가 0개입니다 (total_cd={total_cd})."
             )
+
+        # APK 전용 무결성 가드 및 v1+v2 재서명 (AndroidManifest.xml + classes.dex 생존 시에만 설치 가능 복원)
+        if ext == ".apk":
+            surviving_set = {ent["filename"] for ent, _ in valid_raw_members}
+            missing_critical = [req for req in ("AndroidManifest.xml", "classes.dex") if req not in surviving_set]
+            # Also reject if any native .so library or resources.arsc was locked inside < enc_len
+            damaged_entries = [
+                e["filename"] for e in entries
+                if not e["filename"].endswith("/") and e["local_offset"] < enc_len
+            ]
+            damaged_critical = [
+                d for d in damaged_entries
+                if d in ("AndroidManifest.xml", "classes.dex", "resources.arsc") or d.endswith(".so")
+            ]
+            if missing_critical or damaged_critical:
+                bad_list = ", ".join(sorted(set(missing_critical + damaged_critical)))
+                raise UnrecoverableFormatError(
+                    f"APK 핵심 실행 파일({bad_list})이 암호화 구간({enc_len}B) 내부에 잠겨 설치 가능 복원 불가 — 원본 보존 및 재다운로드 권장"
+                )
+            from .apk_signer import sign_apk_v1_v2
+            unsigned_tmp = out_path + ".unsigned.apk"
+            try:
+                _write_raw_zip_entries(src, unsigned_tmp, valid_raw_members, cancel_check=cancel_check)
+                sig_ver = sign_apk_v1_v2(unsigned_tmp, out_path)
+            finally:
+                if os.path.exists(unsigned_tmp):
+                    try:
+                        os.remove(unsigned_tmp)
+                    except OSError:
+                        pass
+            with zipfile.ZipFile(out_path, "r") as zver:
+                bad = zver.testzip()
+                if bad is not None:
+                    raise RuntimeError(f"Signed APK ZIP CRC verification failed on member: {bad}")
+            kept = len(valid_raw_members)
+            return f"apk_resigned_v1v2({kept}/{total_cd})", {
+                "ok": True,
+                "kept": kept,
+                "total": total_cd,
+                "detail": f"APK OK ({kept}/{total_cd} entries, {sig_ver['detail']})",
+            }
 
         kept = len(valid_raw_members)
         if has_encrypted_or_exotic or large_or_zip64:

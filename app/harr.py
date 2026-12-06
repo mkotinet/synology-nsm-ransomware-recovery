@@ -15,7 +15,7 @@ VIDEO_EXTS = {
 AUDIO_EXTS = {
     ".mp3", ".flac", ".m4a", ".aac", ".wav", ".ogg", ".wma", ".opus",
 }
-ARCHIVE_EXTS = {".zip", ".cbz", ".epub", ".7z", ".rar"}
+ARCHIVE_EXTS = {".zip", ".cbz", ".epub", ".7z", ".rar", ".apk"}
 OFFICE_EXTS = {".docx", ".xlsx", ".pptx", ".hwpx"}
 HWP_OLE_EXTS = {".hwp", ".doc", ".xls", ".ppt"}
 SUBTITLE_EXTS = {".srt", ".smi", ".ass", ".ssa", ".vtt"}
@@ -23,11 +23,14 @@ TEXT_EXTS = {".txt", ".csv", ".md", ".m3u", ".m3u8", ".nfo", ".ini", ".json", ".
 JPEG_IMAGE_EXTS = {".jpg", ".jpeg"}
 NON_JPEG_IMAGE_EXTS = {".png", ".webp", ".gif", ".bmp"}
 IMAGE_EXTS = JPEG_IMAGE_EXTS | NON_JPEG_IMAGE_EXTS
+HEIC_EXTS = {".heic", ".heif"}
+ISO_EXTS = {".iso"}
+EXE_EXTS = {".exe"}
 PDF_EXTS = {".pdf"}
 
 KNOWN_RECOVERABLE_EXTS = (
     VIDEO_EXTS | AUDIO_EXTS | ARCHIVE_EXTS | OFFICE_EXTS | HWP_OLE_EXTS
-    | SUBTITLE_EXTS | TEXT_EXTS | IMAGE_EXTS | PDF_EXTS
+    | SUBTITLE_EXTS | TEXT_EXTS | IMAGE_EXTS | HEIC_EXTS | ISO_EXTS | EXE_EXTS | PDF_EXTS
 )
 
 _SAFE_TAIL_EXT_RE = re.compile(r"^\.[a-z0-9]{1,10}$")
@@ -105,6 +108,12 @@ def classify_extension(ext: str) -> str:
         return "archive"
     if e in IMAGE_EXTS:
         return "image"
+    if e in HEIC_EXTS:
+        return "heic"
+    if e in ISO_EXTS:
+        return "iso"
+    if e in EXE_EXTS:
+        return "exe"
     if e in PDF_EXTS:
         return "pdf"
     return "other"
@@ -220,7 +229,12 @@ def parse_harr_footer_bytes(tail_bytes: bytes, total_file_size: int, filename: s
         info.recover_reason = (
             f"비-JPEG 이미지({authoritative_ext}) — NAS @eaDir 썸네일 존재 시에만 구출 가능"
         )
-    elif cat in ("video", "audio", "archive", "office", "hwp", "subtitle", "text", "image", "pdf"):
+    elif cat == "exe":
+        info.recoverable = False
+        info.recover_reason = (
+            f"실행파일({authoritative_ext}) — PyInstaller/SFX 내장 아카이브 존재 시에만 구출 가능"
+        )
+    elif cat in ("video", "audio", "archive", "office", "hwp", "subtitle", "text", "image", "heic", "iso", "pdf"):
         info.recoverable = True
         info.recover_reason = f"평문 {orig_size - enc_len:,}B 생존 — {cat} 복구 엔진 지원"
     else:
@@ -263,4 +277,13 @@ def parse_harr_footer_file(path: str | os.PathLike, known_size: int | None = Non
                     info.recover_reason = (
                         f"HARR v0x17 전구간 암호화 파일 (크기 {info.orig_size:,}B < {info.enc_len * info.enc_param:,}B, 평문 0B, ent={ent:.2f})"
                     )
+        if info.harr_valid and info.category == "exe" and info.orig_size > info.enc_len:
+            try:
+                from .engines.exe_engine import probe_exe_salvage_kind
+                kind = probe_exe_salvage_kind(str(path), info.orig_size, info.enc_len)
+                if kind:
+                    info.recoverable = True
+                    info.recover_reason = f"내장 아카이브({kind}) 감지 — exe 복구 엔진 지원"
+            except Exception:
+                pass
     return info

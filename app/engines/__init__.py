@@ -13,6 +13,9 @@ from app.engines.image_engine import recover_and_verify_image, find_synology_ead
 from app.engines.pdf_engine import recover_and_verify_pdf
 from app.engines.hwp_engine import recover_and_verify_hwp_or_ole
 from app.engines.text_engine import recover_and_verify_text
+from app.engines.iso_engine import recover_and_verify_iso
+from app.engines.exe_engine import recover_and_verify_exe
+from app.engines.heic_engine import recover_and_verify_heic
 
 
 def recover_and_verify_file(
@@ -73,6 +76,18 @@ def recover_and_verify_file(
             method, verify = recover_and_verify_image(
                 src_nsm_path, tmp_out, orig_size, enc_len, ext, orig_name,
                 sibling_head_bytes=sibling_head_bytes, cancel_check=cancel_check,
+            )
+        elif cat == "heic":
+            method, verify = recover_and_verify_heic(
+                src_nsm_path, tmp_out, orig_size, enc_len, orig_name, cancel_check=cancel_check,
+            )
+        elif cat == "iso":
+            method, verify = recover_and_verify_iso(
+                src_nsm_path, tmp_out, orig_size, enc_len, cancel_check=cancel_check,
+            )
+        elif cat == "exe":
+            method, verify = recover_and_verify_exe(
+                src_nsm_path, tmp_out, orig_size, enc_len, cancel_check=cancel_check,
             )
         elif cat == "pdf":
             method, verify = recover_and_verify_pdf(

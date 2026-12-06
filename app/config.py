@@ -62,7 +62,7 @@ def should_skip_nas_dir(dir_name: str, full_path: str = "") -> bool:
     if dir_name in SKIP_SYSTEM_DIRS or dir_name.startswith("@") or dir_name.lower().endswith(".hbk"):
         return True
     norm = full_path.replace("\\", "/")
-    if "/immich_data/library/thumbs" in norm:
+    if "/immich_data/library/thumbs" in norm or "/immich_data/library/encoded-video" in norm:
         return True
     return False
 

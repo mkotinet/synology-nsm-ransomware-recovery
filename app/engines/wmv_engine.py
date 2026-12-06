@@ -128,9 +128,16 @@ def _scan_surviving_asf_stream_properties(hdr_tail: bytes) -> list[dict]:
     return [found[k] for k in sorted(found.keys())]
 
 
-def _make_synthetic_wmav2_stream_obj(stream_num: int = 1, sample_rate: int = 44100, channels: int = 2, avg_bps: int = 16000) -> dict:
+def _make_synthetic_wmav2_stream_obj(
+    stream_num: int = 1,
+    sample_rate: int = 44100,
+    channels: int = 2,
+    avg_bps: int = 16000,
+    block_align: int | None = None,
+) -> dict:
     """Build standard ASF_Stream_Properties_Object for WMAv2 (0x0161) audio."""
-    block_align = 2973 if sample_rate == 44100 else 3072
+    if block_align is None:
+        block_align = 2973 if sample_rate == 44100 else 3072
     cb_size = 10
     extra = struct.pack("<IIH", 0x00000100, 0x0003, 0x0000)  # standard wmav2 extra bytes
     wave = struct.pack("<HHIIHH", 0x0161, channels, sample_rate, avg_bps, block_align, 16) + struct.pack("<H", cb_size) + extra
@@ -256,53 +263,112 @@ def recover_wmv_file(
         has_video = any(s["is_video"] for s in surviving)
         has_audio = any(s["is_audio"] for s in surviving)
 
-        candidate_configs: list[tuple[str, list[dict]]] = []
-        if has_video and has_audio:
-            candidate_configs.append(("surviving_va", surviving))
-        elif has_video:
-            v_nums = {s["stream_num"] for s in surviving}
-            aud_num = 1 if 1 not in v_nums else 2
-            candidate_configs.append(("surviving_v_wmav2_44k", [_make_synthetic_wmav2_stream_obj(aud_num, 44100, 2)] + surviving))
-            candidate_configs.append(("surviving_v_wmav2_48k", [_make_synthetic_wmav2_stream_obj(aud_num, 48000, 2)] + surviving))
-            candidate_configs.append(("surviving_v_only", surviving))
-        else:
-            # Header < 4KB: probe standard lecture/movie WMV presets using surviving packet chunk
-            base_audio = surviving if has_audio else [_make_synthetic_wmav2_stream_obj(1, 44100, 2)]
-            v_num = 2 if any(s["stream_num"] == 1 for s in base_audio) else 1
-            for fourcc in (b"WMV2", b"WMV3"):
-                for vw, vh in ((640, 480), (800, 600), (1024, 768), (1280, 720), (320, 240)):
-                    candidate_configs.append((
-                        f"preset_{fourcc.decode()}_{vw}x{vh}",
-                        base_audio + [_make_synthetic_wmv_video_stream_obj(v_num, vw, vh, fourcc)],
-                    ))
+        import re
 
-        # Mini-probe candidate configs on first ~1.5MB of packets if multiple candidates
-        chosen_tag, chosen_streams = candidate_configs[0]
-        if len(candidate_configs) > 1 and shutil.which("ffmpeg"):
-            mini_pkts_n = min(pkt_count, max(16, (1536 * 1024) // pkt_size))
-            src.seek(pkt_start)
-            mini_payload = src.read(mini_pkts_n * pkt_size)
-            mini_asf = tmp_out + ".mini.wmv"
-            try:
-                for tag, streams in candidate_configs:
-                    _check_cancel(cancel_check)
+        mini_pkts_n = min(pkt_count, max(24, (2048 * 1024) // pkt_size))
+        src.seek(pkt_start)
+        mini_payload = src.read(mini_pkts_n * pkt_size)
+        mini_asf = tmp_out + ".mini.wmv"
+
+        chosen_tag = "surviving_va"
+        chosen_streams: list[dict] = list(surviving)
+        audio_verified = has_audio
+
+        try:
+            # 1) Determine video stream (surviving or probed preset with -frames:v 15 -xerror)
+            if has_video:
+                video_stream = next(s for s in surviving if s["is_video"])
+                v_tag = "surviving_v"
+            else:
+                v_num = 2 if any(s["stream_num"] == 1 for s in surviving) else 1
+                v_cands: list[tuple[str, dict]] = []
+                for fourcc in (b"WMV2", b"WMV3", b"WVC1", b"MP43"):
+                    for vw, vh in ((640, 480), (800, 600), (720, 480), (1024, 768), (1280, 720), (640, 360), (480, 360), (320, 240)):
+                        v_cands.append((f"preset_{fourcc.decode()}_{vw}x{vh}", _make_synthetic_wmv_video_stream_obj(v_num, vw, vh, fourcc)))
+                v_tag, video_stream = v_cands[0]
+                if shutil.which("ffmpeg"):
+                    # Two-pass: strict 15-frame -xerror first, then 3-frame fallback
+                    matched_v = False
+                    for frames_n, strict in ((15, True), (3, False)):
+                        if matched_v:
+                            break
+                        for tag, vs in v_cands:
+                            _check_cancel(cancel_check)
+                            with open(mini_asf, "wb") as mf:
+                                mf.write(_build_asf_header_and_data_prefix([vs], pkt_size, mini_pkts_n))
+                                mf.write(mini_payload)
+                            vcmd = ["ffmpeg", "-v", "error"]
+                            if strict:
+                                vcmd.append("-xerror")
+                            vcmd += ["-i", mini_asf, "-map", "0:v:0", "-frames:v", str(frames_n), "-f", "null", "-"]
+                            pr = _run_ffmpeg(vcmd, timeout=15, cancel_check=cancel_check)
+                            if pr.returncode == 0 and (not strict or not pr.stderr.strip()):
+                                v_tag, video_stream = tag, vs
+                                matched_v = True
+                                break
+
+            # 2) Determine audio stream (surviving or dynamic block_align + WMAv2 preset probe)
+            if has_audio:
+                audio_stream: dict | None = next(s for s in surviving if s["is_audio"])
+                a_tag = "surviving_a"
+                audio_verified = True
+            else:
+                aud_num = 1 if video_stream["stream_num"] != 1 else 2
+                audio_stream = None
+                a_tag = "vonly"
+                audio_verified = False
+                if shutil.which("ffmpeg"):
+                    # Initial probe with large block_align=5945 to discover true packet size from ffmpeg diagnostic
+                    cand_aligns: list[int] = [1366, 1487, 1115, 2230, 2973, 743, 372, 768, 1536, 3072, 5945]
+                    probe_a = _make_synthetic_wmav2_stream_obj(aud_num, 44100, 2, 16000, block_align=5945)
                     with open(mini_asf, "wb") as mf:
-                        mf.write(_build_asf_header_and_data_prefix(streams, pkt_size, mini_pkts_n))
+                        mf.write(_build_asf_header_and_data_prefix([probe_a, video_stream], pkt_size, mini_pkts_n))
                         mf.write(mini_payload)
-                    pr = _run_ffmpeg(
-                        ["ffmpeg", "-v", "error", "-i", mini_asf, "-map", "0:v:0", "-frames:v", "1", "-f", "null", "-"],
-                        timeout=15,
+                    pr0 = _run_ffmpeg(
+                        ["ffmpeg", "-v", "error", "-i", mini_asf, "-map", "0:a:0", "-t", "1", "-f", "null", "-"],
+                        timeout=12,
                         cancel_check=cancel_check,
                     )
-                    if pr.returncode == 0 and not pr.stderr.strip():
-                        chosen_tag, chosen_streams = tag, streams
-                        break
-            finally:
-                if os.path.exists(mini_asf):
-                    try:
-                        os.remove(mini_asf)
-                    except OSError:
-                        pass
+                    m_ba = re.search(r"Input packet size too small \((\d+)\s*<", pr0.stderr or "")
+                    if m_ba:
+                        detected_ba = int(m_ba.group(1))
+                        if 128 <= detected_ba <= 16384:
+                            cand_aligns = [detected_ba] + [x for x in cand_aligns if x != detected_ba]
+
+                    # Probe (block_align, sample_rate, channels) with strict -xerror
+                    sr_ch_grid = (
+                        (44100, 2), (44100, 1), (32000, 2), (32000, 1),
+                        (22050, 2), (22050, 1), (48000, 2), (16000, 1),
+                    )
+                    for ba in cand_aligns[:6]:
+                        if audio_verified:
+                            break
+                        for sr, ch in sr_ch_grid:
+                            _check_cancel(cancel_check)
+                            est_bps = max(4000, int(ba * sr / 2048))
+                            a_cand = _make_synthetic_wmav2_stream_obj(aud_num, sr, ch, est_bps, block_align=ba)
+                            with open(mini_asf, "wb") as mf:
+                                mf.write(_build_asf_header_and_data_prefix([a_cand, video_stream], pkt_size, mini_pkts_n))
+                                mf.write(mini_payload)
+                            pa = _run_ffmpeg(
+                                ["ffmpeg", "-v", "error", "-xerror", "-i", mini_asf, "-map", "0:a:0", "-t", "2", "-f", "null", "-"],
+                                timeout=12,
+                                cancel_check=cancel_check,
+                            )
+                            if pa.returncode == 0 and not (pa.stderr or "").strip():
+                                audio_stream = a_cand
+                                a_tag = f"wmav2_{sr}hz_{ch}ch_ba{ba}"
+                                audio_verified = True
+                                break
+
+            chosen_streams = ([audio_stream] if audio_stream is not None else []) + [video_stream]
+            chosen_tag = f"{v_tag}_{a_tag}"
+        finally:
+            if os.path.exists(mini_asf):
+                try:
+                    os.remove(mini_asf)
+                except OSError:
+                    pass
 
         raw_asf = tmp_out + ".raw.wmv"
         try:
@@ -311,10 +377,10 @@ def recover_wmv_file(
                 src.seek(pkt_start)
                 _copy_range(src, dst, pkt_count * pkt_size, cancel_check=cancel_check)
 
-            attempts = [
-                (["ffmpeg", "-y", "-v", "error", "-fflags", "+genpts", "-err_detect", "ignore_err", "-i", raw_asf, "-map", "0:v:0", "-map", "0:a:0?", "-c", "copy", "-f", "asf", tmp_out], "remux_va"),
-                (["ffmpeg", "-y", "-v", "error", "-fflags", "+genpts", "-err_detect", "ignore_err", "-i", raw_asf, "-map", "0:v:0", "-c", "copy", "-f", "asf", tmp_out], "remux_vonly"),
-            ]
+            attempts = []
+            if audio_verified:
+                attempts.append((["ffmpeg", "-y", "-v", "error", "-fflags", "+genpts", "-err_detect", "ignore_err", "-i", raw_asf, "-map", "0:v:0", "-map", "0:a:0?", "-c", "copy", "-f", "asf", tmp_out], "remux_va"))
+            attempts.append((["ffmpeg", "-y", "-v", "error", "-fflags", "+genpts", "-err_detect", "ignore_err", "-i", raw_asf, "-map", "0:v:0", "-c", "copy", "-f", "asf", tmp_out], "remux_vonly"))
             last_err = ""
             for cmd, rtag in attempts:
                 r = _run_ffmpeg(cmd, timeout=600, cancel_check=cancel_check)

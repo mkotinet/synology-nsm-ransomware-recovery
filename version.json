@@ -1,25 +1,25 @@
 {
-  "version": "2.3.1",
-  "build": "20261203-02",
-  "released_at": "2026-12-03 18:30 KST",
+  "version": "2.4.0",
+  "build": "20261206-01",
+  "released_at": "2026-12-06 20:10 KST",
   "name": "NSM 랜섬웨어 자동 복구 허브 (NSM Recovery Hub)",
-  "title": "NSM Recovery Hub v2.3.0 — AVI·WMV·MKV·MP4 차세대 포렌식 + 한글(.hwp→.hwpx)·자막·FLAC 무손실 복구 엔진",
-  "releaseNotes": "DS1019+ 전수 포렌식에서 도출된 미복구 영상(AVI/WMV/MKV Header Stripping·MP4 ===SEP=== & 오디오 보수 카빙·VOB), 한글(.hwp→표준 .hwpx 승격), 자막/텍스트(.smi CP949/.srt/.ass/.txt), 무손실 FLAC(CRC-8 STREAMINFO)·대용량 ID3 MP3·사촌 JPEG·PDF PNG Predictor·42B 빈 스텁 & HARR v0x17 오탐 차단 및 50,000건 마운트 가드 스캔을 적용했습니다.",
+  "title": "NSM Recovery Hub v2.4.0 — ISO/UDF·APK(v1+v2 재서명)·PyInstaller EXE·HEIC·7z 말단헤더 & WMV/AVI/MKV 고도화",
+  "releaseNotes": "미지원 확장자 실물 포렌식 결과를 반영해 ISO9660/UDF 부팅 재패키징, APK v1+v2(RSA-2048) 자체 서명 복원, PyInstaller/SFX EXE 아카이브 구출, HEIC 모션포토·프리뷰 추출, 7z 32B 시그니처 헤더 재합성, WMV WMAv2 동적 block_align 프로브, AVI DIV3/MP43 프로브, MKV 자매 CodecPrivate 이식 및 5.1ch AAC 프로브를 탑재했습니다.",
   "features": [
     {
+      "icon": "💿",
+      "title": "ISO9660·UDF 부팅 이미지 & APK v1+v2 재서명 & PyInstaller/SFX EXE 구출",
+      "desc": "4KB 암호화 ISO의 System Area 제로 패딩 복원, 256KB UDF ISO의 7z 추출 + xorriso 부팅 재패키징, AndroidManifest+DEX 생존 APK의 v1+v2 재서명, PyInstaller/SFX 내장 아카이브 구출을 지원합니다."
+    },
+    {
+      "icon": "🖼️",
+      "title": "HEIC 모션포토/프리뷰 복구 & 7z 말단 헤더 재합성",
+      "desc": "HEIC 내부 평문 모션포토 MP4 키프레임 및 내장 JPEG 프리뷰를 구출하고, 7z 말단 EncodedHeader로부터 32B SignatureHeader를 재합성해 내부 목록 확인 및 생존 솔리드 블록 추출을 수행합니다."
+    },
+    {
       "icon": "🎬",
-      "title": "AVI·WMV·MKV Header Stripping·MP4 ===SEP=== 및 오디오 보수 트랙 카빙",
-      "desc": "Xvid/DivX/AC-3 AVI RIFF 재조립, WMV ASF 패킷 동기화, MKV 0x00/AC-3 Header Stripping + AAC 프로브 + 다중 키프레임 스캔, MP4 ===SEP=== 테일러·형제 tail moov·오디오 보수 카빙을 지원합니다."
-    },
-    {
-      "icon": "📝",
-      "title": "한글(.hwp→.hwpx 승격)·자막(.smi/.srt/.ass)·PDF 스캔 및 무손실 FLAC 복구",
-      "desc": "HWP v5 OLE2 Section/PrvText를 표준 .hwpx(OWPML)로 승격 복원하고, CP949 .smi/<SAMI> 래핑, CRC-8 검증 기반 24bit/96kHz FLAC STREAMINFO 합성, 16MB MP3, 사촌 폴더 JPEG 이식 및 PDF JPEG/PNG Predictor를 지원합니다."
-    },
-    {
-      "icon": "🛡️",
-      "title": "HARR 42B 스텁·v0x17 전구간 암호 차단 & rclone 마운트 경계 스캔 가드(50,000건)",
-      "desc": "rclone_cache·PlexMediaServer·rclone FUSE 마운트 경계(st_dev)를 안전하게 건너뛰고, HARR v0x17(<1MB) 엔트로피 판별과 42B 빈 파일 스텁을 정확히 분류합니다."
+      "title": "WMV WMAv2 동적 block_align · AVI DIV3 프로브 · MKV 자매 CodecPrivate 이식",
+      "desc": "WMV 인강 오디오 block_align 자동 탐지, AVI DIV3/MP43 FourCC 동적 프로브, MKV 자매 에피소드 CodecPrivate 이식 및 5.1ch AAC 프로브, Immich 파생 캐시(encoded-video) 스캔 제외를 적용했습니다."
     }
   ]
 }
