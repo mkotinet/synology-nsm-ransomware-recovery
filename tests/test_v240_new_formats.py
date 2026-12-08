@@ -279,6 +279,96 @@ class TestV240NewFormats(unittest.TestCase):
         self.assertIn("'0ACXZlocPxUjoUk9PVA' in parents", captured_params["q"])
         self.assertNotIn("'root' in parents", captured_params["q"])
 
+    def test_v242_gdrive_fast_scan_parallel_peek_tps_boost_and_cancel(self):
+        import json
+        from datetime import datetime, timedelta, timezone
+        from unittest.mock import MagicMock, patch
+        from app.db import Database
+        from app.gdrive_client import GoogleDriveClient, JobCancelledError
+        from app.harr import parse_harr_footer_bytes
+        from app.worker import RecoveryWorker
+
+        future_exp = (datetime.now(timezone.utc) + timedelta(minutes=30)).isoformat()
+        conf_p = self.tmp / "rclone_v242.conf"
+        conf_p.write_text(
+            "[gdrive_personal]\n"
+            "type = drive\n"
+            "client_id = 1234567890-custom.apps.googleusercontent.com\n"
+            "client_secret = dummy-secret-value\n"
+            f"token = {json.dumps({'access_token': 'tok_custom', 'expiry': future_exp})}\n",
+            encoding="utf-8",
+        )
+        db = Database(self.tmp / "test_v242.db")
+        gd = GoogleDriveClient(db, conf_path=conf_p)
+
+        # 1) Custom OAuth client auto-boosts TPS from 1.2 -> 8.0
+        self.assertAlmostEqual(gd._effective_tps_limit(), 8.0, places=1)
+        db.update_settings({"gdrive_tps_limit": 12.0})
+        self.assertAlmostEqual(gd._effective_tps_limit(), 12.0, places=1)
+
+        # 2) Fast scan (peek_harr=False) performs 0 peek_harr_footer calls & resolves folder paths
+        def fake_req(method, url, **kwargs):
+            q = (kwargs.get("params") or {}).get("q", "")
+            m = MagicMock()
+            if "mimeType = 'application/vnd.google-apps.folder'" in q:
+                m.json.return_value = {"files": [{"id": "dir1", "name": "Movies", "parents": ["root"]}]}
+            else:
+                m.json.return_value = {
+                    "files": [
+                        {"id": "f_mp4", "name": "clip.mp4.nsm", "size": "10485760", "parents": ["dir1"]},
+                        {"id": "f_png", "name": "pic.png.nsm", "size": "50000", "parents": ["dir1"]},
+                        {"id": "f_tiny", "name": "tiny.pdf.nsm", "size": "1024", "parents": ["dir1"]},
+                    ]
+                }
+            return m
+
+        gd._request = fake_req  # type: ignore[method-assign]
+        stages: list[tuple[int, int, str]] = []
+        with patch.object(gd, "peek_harr_footer", side_effect=AssertionError("should not call peek in fast mode")):
+            rows = gd.scan_nsm_files(
+                drive_id="",
+                peek_harr=False,
+                max_items=100,
+                status_cb=lambda d, t, msg: stages.append((d, t, msg)),
+            )
+        self.assertEqual(len(rows), 3)
+        by_id = {r["file_id"]: r for r in rows}
+        self.assertEqual(by_id["f_mp4"]["path"], "Movies/clip.mp4.nsm")
+        self.assertTrue(by_id["f_mp4"]["harr"]["recoverable"])
+        self.assertFalse(by_id["f_mp4"]["harr"]["harr_valid"])
+        self.assertFalse(by_id["f_png"]["harr"]["recoverable"])
+        self.assertFalse(by_id["f_tiny"]["harr"]["recoverable"])
+        self.assertTrue(any("고속 스캔 완료" in s[2] for s in stages))
+
+        # 3) Deep scan (peek_harr=True) runs parallel peek_harr_footer and invokes status_cb
+        peek_calls: list[str] = []
+        def fake_peek(file_id: str, file_size: int, filename: str):
+            peek_calls.append(file_id)
+            return parse_harr_footer_bytes(b"", file_size, filename)
+
+        deep_stages: list[tuple[int, int, str]] = []
+        with patch.object(gd, "peek_harr_footer", side_effect=fake_peek):
+            deep_rows = gd.scan_nsm_files(
+                drive_id="",
+                peek_harr=True,
+                max_items=100,
+                status_cb=lambda d, t, msg: deep_stages.append((d, t, msg)),
+            )
+        self.assertEqual(len(deep_rows), 3)
+        self.assertEqual(set(peek_calls), {"f_mp4", "f_png", "f_tiny"})
+        self.assertTrue(any("병렬 푸터 분석" in s[2] for s in deep_stages))
+
+        # 4) Cancel check stops scan cleanly
+        with self.assertRaises(JobCancelledError):
+            gd.scan_nsm_files(drive_id="", peek_harr=False, cancel_check=lambda: True)
+
+        # 5) Worker cancel_scan marks running/queued scan as cancelled
+        worker = RecoveryWorker(db, gd)
+        db.create_scan("scan_gd_cancel_test", "gdrive", "내 드라이브", "")
+        worker.cancel_scan("scan_gd_cancel_test")
+        sc = db.get_scan("scan_gd_cancel_test")
+        self.assertEqual(sc["status"], "cancelled")
+
 
 if __name__ == "__main__":
     unittest.main()

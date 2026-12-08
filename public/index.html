@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
-  <meta name="app-version" content="2.4.1">
+  <meta name="app-version" content="2.4.2">
   <meta name="theme-color" content="#0b0f17">
   <meta name="mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-capable" content="yes">
@@ -12,7 +12,7 @@
   <link rel="manifest" href="/manifest.json">
   <link rel="icon" type="image/png" sizes="192x192" href="/static/icons/icon-192.png">
   <link rel="apple-touch-icon" sizes="180x180" href="/static/icons/apple-touch-icon.png">
-  <link rel="stylesheet" href="/static/style.css?v=2.4.1">
+  <link rel="stylesheet" href="/static/style.css?v=2.4.2">
 </head>
 <body>
   <!-- 0) 비인가자 정보 노출 원천 차단 인증 게이트웨이 -->
@@ -70,7 +70,7 @@
           <div class="brand-group">
             <img src="/static/icons/icon-192.png" alt="" class="brand-logo" width="36" height="36">
             <div>
-              <h1 class="brand-title">NSM Recovery Hub <span class="ver-pill" id="verBadge">v2.4.1</span></h1>
+              <h1 class="brand-title">NSM Recovery Hub <span class="ver-pill" id="verBadge">v2.4.2</span></h1>
               <p class="brand-sub" id="kstClock">KST 동기화 중...</p>
             </div>
           </div>
@@ -269,14 +269,19 @@
             </div>
             <div class="dir-chips" id="gdriveFolderChips"></div>
             <div class="action-bar">
+              <select id="gdriveScanModeSelect" class="toolbar-select" aria-label="Google Drive 스캔 모드">
+                <option value="fast" selected>⚡ 고속 목록 스캔 (1만건 ~40초)</option>
+                <option value="deep">🔍 정밀 HARR 푸터 스캔 (8배 병렬)</option>
+              </select>
               <select id="gdriveMaxItemsSelect" class="toolbar-select" aria-label="Google Drive 스캔 최대 개수">
-                <option value="500" selected>최대 500건</option>
+                <option value="500">최대 500건</option>
                 <option value="3000">최대 3,000건</option>
                 <option value="10000">최대 10,000건</option>
-                <option value="20000">최대 20,000건</option>
+                <option value="20000" selected>최대 20,000건</option>
                 <option value="50000">최대 50,000건</option>
               </select>
-              <button type="button" class="btn-primary" id="btnGdriveScan">🔍 Google Drive .nsm 정밀 스캔</button>
+              <button type="button" class="btn-primary" id="btnGdriveScan">🔍 Google Drive .nsm 스캔</button>
+              <button type="button" class="btn-chip btn-danger-ghost hidden" id="btnGdriveCancelScan">⏹️ 스캔 중지</button>
               <button type="button" class="btn-chip" id="btnGdriveUp" disabled>⬆ 상위 폴더</button>
               <button type="button" class="btn-ghost-sm" id="btnGdriveRootReset">🏠 루트로 초기화</button>
             </div>
@@ -307,7 +312,7 @@
               <button type="button" class="btn-success" id="btnGdriveRecoverAll">⚡ 복구 가능 전체 원격 복원</button>
               <button type="button" class="btn-secondary" id="btnGdriveRecoverSelected">☑ 선택 항목만 실행</button>
             </div>
-            <p class="muted-text" style="margin-top:8px;">※ Google Drive 파일은 벌크 폴더 캐싱 + HTTP Range(128B) 푸터 판독으로 쿼터를 95% 절약하며, 동일 MD5 중복 업로드를 자동 방지합니다.</p>
+            <p class="muted-text" style="margin-top:8px;">※ 고속 목록 스캔(기본)은 1만 건 이상도 수십 초 만에 조회하며, 실제 복구 시점에 정확한 HTTP Range(128B) HARR 푸터를 자동 판독합니다. 정밀 모드 선택 시 개인 OAuth 기준 8스레드 병렬(8 TPS)로 즉시 분석합니다.</p>
           </div>
         </div>
 
@@ -421,7 +426,7 @@
               <div class="form-row">
                 <label class="field-inline">
                   <span>Google API 초당 요청 제한 (TPS)</span>
-                  <input type="number" id="setGdriveTps" step="0.1" min="0.3" max="10.0" value="1.2">
+                  <input type="number" id="setGdriveTps" step="0.1" min="0.3" max="20.0" value="1.2">
                 </label>
                 <label class="field-inline">
                   <span>기본 NAS .nsm 정리 방식</span>
@@ -522,7 +527,7 @@
   <div class="modal-backdrop hidden" id="modalWhatsNew">
     <div class="modal-sheet">
       <div class="modal-header">
-        <h3>🚀 새로운 업데이트 <span class="ver-pill" id="whatsNewVerBadge">v2.4.1</span></h3>
+        <h3>🚀 새로운 업데이트 <span class="ver-pill" id="whatsNewVerBadge">v2.4.2</span></h3>
         <button type="button" class="btn-close-modal" id="btnCloseWhatsNew">✕</button>
       </div>
       <div class="modal-body" id="whatsNewBody"></div>
@@ -557,6 +562,6 @@
   </div>
 
   <div class="toast-container" id="toastContainer"></div>
-  <script src="/static/app.js?v=2.4.1"></script>
+  <script src="/static/app.js?v=2.4.2"></script>
 </body>
 </html>

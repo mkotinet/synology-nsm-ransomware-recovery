@@ -76,7 +76,9 @@ class RecoveryWorker:
         self._stop = threading.Event()
         self._log_lock = threading.Lock()
         self._cancel_jobs: set[str] = set()
+        self._cancel_scans: set[str] = set()
         self._active_job_id: str | None = None
+        self._active_scan_id: str | None = None
         self._last_watch_ts = 0.0
         self._nas_root_cache: dict | None = None
         self._nas_root_cache_ts = 0.0
@@ -392,6 +394,11 @@ class RecoveryWorker:
         if self._active_job_id != job_id:
             self.db.update_job(job_id, status="cancelled", finished_kst=get_kst_now_str())
 
+    def cancel_scan(self, scan_id: str) -> None:
+        self._cancel_scans.add(scan_id)
+        if self._active_scan_id != scan_id:
+            self.db.finish_scan(scan_id, "cancelled", error="사용자에 의해 스캔이 취소되었습니다.")
+
     def get_queue_status(self) -> dict:
         settings = self.db.get_settings()
         return {
@@ -475,18 +482,32 @@ class RecoveryWorker:
 
     def _exec_gdrive_scan(self, task: dict) -> None:
         scan_id = task["scan_id"]
+        if scan_id in self._cancel_scans:
+            self.db.finish_scan(scan_id, "cancelled", error="사용자에 의해 스캔이 취소되었습니다.")
+            return
+        self._active_scan_id = scan_id
         drive_id = task.get("drive_id", "")
         folder_id = task.get("folder_id", "")
-        peek_harr = bool(task.get("peek_harr", True))
+        peek_harr = bool(task.get("peek_harr", False))
         max_items = int(task.get("max_items", 500) or 500)
-        self.log(f"[GDrive Scan] 시작: driveId={drive_id or 'personal'} folderId={folder_id or 'root'} max={max_items}")
+        mode_str = "정밀푸터(병렬)" if peek_harr else "고속목록"
+        self.log(f"[GDrive Scan] 시작({mode_str}): driveId={drive_id or 'personal'} folderId={folder_id or 'root'} max={max_items}")
         try:
+            def _on_status(done: int, total: int, stage: str) -> None:
+                self.db.update_scan_progress(
+                    scan_id,
+                    total_nsm=total,
+                    summary={"stage": stage, "done": done, "total": total, "peek_harr": peek_harr},
+                )
+
             items = self.gdrive.scan_nsm_files(
                 drive_id=drive_id,
                 folder_id=folder_id,
                 peek_harr=peek_harr,
                 max_items=max_items,
                 progress_cb=lambda m: self.log(f"[GDrive Scan] {m}"),
+                cancel_check=lambda: scan_id in self._cancel_scans,
+                status_cb=_on_status,
             )
             cat_counts: Counter = Counter()
             ext_counts: Counter = Counter()
@@ -499,16 +520,28 @@ class RecoveryWorker:
                 else:
                     unrec_cnt += 1
                 cat_counts[h.get("category", "other")] += 1
-                ext_counts[h.get("orig_ext", "(unknown)")] += 1
+                ext_counts[h.get("orig_ext") or "(unknown)"] += 1
 
-            summary = {"categories": dict(cat_counts), "top_exts": dict(ext_counts.most_common(20))}
+            summary = {
+                "categories": dict(cat_counts),
+                "top_exts": dict(ext_counts.most_common(20)),
+                "peek_harr": peek_harr,
+                "truncated": len(items) >= max_items,
+            }
             self.db.finish_scan(
                 scan_id, "completed", len(items), total_bytes, rec_cnt, unrec_cnt, summary=summary, items=items
             )
-            self.log(f"[GDrive Scan] 완료: 총 {len(items)}개 (.nsm), 복구가능 {rec_cnt}개, 불가 {unrec_cnt}개")
+            self.log(f"[GDrive Scan] 완료({mode_str}): 총 {len(items)}개 (.nsm), 복구가능 {rec_cnt}개, 불가 {unrec_cnt}개")
+        except JobCancelledError:
+            self.db.finish_scan(scan_id, "cancelled", error="사용자에 의해 스캔이 취소되었습니다.")
+            self.log(f"[GDrive Scan] 취소됨: {scan_id}")
         except Exception as e:
             self.db.finish_scan(scan_id, "failed", error=str(e))
             self.log(f"[GDrive Scan Error] {e}")
+        finally:
+            if self._active_scan_id == scan_id:
+                self._active_scan_id = None
+            self._cancel_scans.discard(scan_id)
 
     def _fix_nas_owner(self, path: Path, is_dir: bool = False, mtime: float | None = None) -> None:
         try:

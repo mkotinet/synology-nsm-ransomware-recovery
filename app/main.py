@@ -59,7 +59,7 @@ class GdriveScanRequest(BaseModel):
     drive_id: str = ""
     folder_id: str = ""
     folder_name: str = "/"
-    peek_harr: bool = True
+    peek_harr: bool = False
     max_items: int = Field(default=500, ge=1, le=50000)
 
 
@@ -81,7 +81,7 @@ class SettingsPatchRequest(BaseModel):
     nas_auto_promote: Optional[bool] = None
     nas_overwrite_existing: Optional[bool] = None
     gdrive_cleanup_mode: Optional[str] = Field(default=None, pattern="^(trash|delete|keep)$")
-    gdrive_tps_limit: Optional[float] = Field(default=None, ge=0.3, le=10.0)
+    gdrive_tps_limit: Optional[float] = Field(default=None, ge=0.3, le=20.0)
     gdrive_bwlimit: Optional[str] = None
     watch_enabled: Optional[bool] = None
     watch_interval_min: Optional[int] = Field(default=None, ge=10, le=10080)
@@ -333,6 +333,12 @@ def create_app(
         if not sc:
             raise HTTPException(status_code=404, detail="스캔 기록을 찾을 수 없습니다.")
         return {"ok": True, "scan": sc}
+
+    @app.post("/api/scans/{scan_id}/cancel")
+    def cancel_scan(scan_id: str, request: Request, _sess: dict = Depends(require_auth)):
+        worker_inst.cancel_scan(scan_id)
+        db_inst.add_audit("SCAN_CANCELLED", scan_id, "OK", get_client_ip(request), request.headers.get("user-agent", ""))
+        return {"ok": True}
 
     @app.post("/api/recover/start")
     def start_recovery(body: RecoverStartRequest, request: Request, _sess: dict = Depends(require_auth)):

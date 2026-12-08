@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import configparser
 from datetime import datetime, timezone
 import hashlib
@@ -18,7 +19,14 @@ import requests
 
 from app.config import RCLONE_BIN, RCLONE_CONF, get_kst_now_str
 from app.db import Database
-from app.harr import HarrInfo, JobCancelledError, parse_harr_footer_bytes
+from app.harr import (
+    HarrInfo,
+    JobCancelledError,
+    NON_JPEG_IMAGE_EXTS,
+    classify_extension,
+    parse_harr_footer_bytes,
+    resolve_recovered_name,
+)
 
 
 class RateLimitCooldownError(RuntimeError):
@@ -222,9 +230,16 @@ class GoogleDriveClient:
                 raise RuntimeError("Google Drive OAuth access_token을 얻을 수 없습니다.")
             return token
 
-    def _throttle(self) -> None:
+    def _effective_tps_limit(self) -> float:
         settings = self.db.get_settings()
-        tps = max(0.3, float(settings.get("gdrive_tps_limit", 1.2) or 1.2))
+        raw_tps = float(settings.get("gdrive_tps_limit", 1.2) or 1.2)
+        has_custom = bool(self.get_config_status().get("has_custom_client_id"))
+        if has_custom and raw_tps <= 1.5:
+            return 8.0
+        return max(0.3, min(20.0, raw_tps))
+
+    def _throttle(self) -> None:
+        tps = self._effective_tps_limit()
         min_gap = 1.0 / tps
         wait_for = 0.0
         with self._rate_lock:
@@ -407,12 +422,19 @@ class GoogleDriveClient:
         )
         return parse_harr_footer_bytes(resp.content, file_size, filename)
 
-    def _prefetch_all_folders(self, drive_id: str = "", max_pages: int = 10) -> tuple[dict[str, dict], dict[str, list[str]]]:
-        """Bulk-fetch all folders in a Drive (1-2 API calls) to build path map & child tree without BFS storms."""
+    def _prefetch_all_folders(
+        self,
+        drive_id: str = "",
+        max_pages: int = 40,
+        cancel_check: Callable[[], bool] | None = None,
+    ) -> tuple[dict[str, dict], dict[str, list[str]], dict[str, str]]:
+        """Bulk-fetch all folders in a Drive to build path map & child tree without per-file API calls."""
         folders: dict[str, dict] = {}
         children_map: dict[str, list[str]] = {}
         pt = None
         for _ in range(max_pages):
+            if cancel_check and cancel_check():
+                raise JobCancelledError("사용자에 의해 스캔이 취소되었습니다.")
             params = {
                 "q": "mimeType = 'application/vnd.google-apps.folder' and trashed = false",
                 "includeItemsFromAllDrives": "true",
@@ -468,7 +490,7 @@ class GoogleDriveClient:
             bulk_rows.append((fid, meta["name"], meta["parent_id"], full, now))
         if bulk_rows:
             self.db.set_cached_folders_bulk(bulk_rows)
-        return folders, children_map
+        return folders, children_map, resolved_cache
 
     def _collect_descendant_folder_ids(
         self, root_folder_id: str, drive_id: str = "", max_folders: int = 5000, children_map: dict[str, list[str]] | None = None
@@ -501,6 +523,39 @@ class GoogleDriveClient:
                 continue
         return collected
 
+    @staticmethod
+    def _estimate_harr_fast(filename: str, file_size: int) -> HarrInfo:
+        """Fast-scan heuristic classification without Range HTTP call (exact HARR footer read at recovery time)."""
+        _, guessed_ext = resolve_recovered_name(filename, "")
+        ext = "" if guessed_ext == ".bin" else guessed_ext
+        cat = classify_extension(ext) if ext else "other"
+        est_orig = max(0, file_size - 54)
+        est_enc = 262144 if file_size >= 512 * 1024 * 1024 else 4096
+        info = HarrInfo(
+            harr_valid=False,
+            file_size=file_size,
+            orig_ext=ext,
+            orig_size=est_orig,
+            enc_len=est_enc,
+            category=cat,
+            recoverable=False,
+            recover_reason="",
+        )
+        if file_size <= 50:
+            info.recover_reason = "소형/빈 스텁(≤50B) — 복구 대상 없음"
+        elif est_orig <= 4096:
+            info.recover_reason = f"고속 스캔: 4KB 이하 소형 파일({file_size:,}B) — 복구 불가 추정"
+        elif ext in NON_JPEG_IMAGE_EXTS:
+            info.recover_reason = f"고속 스캔: 비-JPEG 이미지({ext}) — 복구 불가 추정"
+        elif ext and cat == "other":
+            info.recover_reason = f"고속 스캔: 미지원 확장자({ext}) — 복구 불가 추정"
+        else:
+            info.recoverable = True
+            info.recover_reason = (
+                f"고속 스캔 후보 ({file_size:,}B, {ext or '확장자 미표기'}) — 복구 실행 시 HARR 푸터 자동 판독"
+            )
+        return info
+
     def scan_nsm_files(
         self,
         drive_id: str = "",
@@ -508,12 +563,16 @@ class GoogleDriveClient:
         peek_harr: bool = True,
         max_items: int = 500,
         progress_cb: Callable[[str], None] | None = None,
+        cancel_check: Callable[[], bool] | None = None,
+        status_cb: Callable[[int, int, str], None] | None = None,
     ) -> list[dict]:
-        """Search Google Drive (.nsm files) in Personal Drive or Shared Drive with bulk folder prefetch."""
+        """Search Google Drive (.nsm files) in Personal or Shared Drive with fast mode or 8-thread parallel footer peek."""
         nsm_rows: list[dict] = []
         if progress_cb:
             progress_cb("Google Drive 폴더 트리 벌크 캐싱 중...")
-        _, children_map = self._prefetch_all_folders(drive_id=drive_id)
+        if status_cb:
+            status_cb(0, 0, "Google Drive 폴더 트리 벌크 캐싱 중...")
+        _, children_map, resolved_paths = self._prefetch_all_folders(drive_id=drive_id, cancel_check=cancel_check)
 
         target_parent_set: set[str] | None = None
         if folder_id and folder_id != "root" and folder_id != drive_id:
@@ -522,7 +581,11 @@ class GoogleDriveClient:
             )
 
         pt = None
+        page_no = 0
         while len(nsm_rows) < max_items:
+            if cancel_check and cancel_check():
+                raise JobCancelledError("사용자에 의해 스캔이 취소되었습니다.")
+            page_no += 1
             params = {
                 "q": "name contains '.nsm' and trashed = false and mimeType != 'application/vnd.google-apps.folder'",
                 "includeItemsFromAllDrives": "true",
@@ -549,28 +612,52 @@ class GoogleDriveClient:
                 nsm_rows.append(f)
                 if len(nsm_rows) >= max_items:
                     break
+            if status_cb:
+                status_cb(len(nsm_rows), len(nsm_rows), f"Google Drive .nsm 목록 탐색 중 ({len(nsm_rows):,}건 발견, 페이지 {page_no})...")
             pt = res.get("nextPageToken")
             if not pt:
                 break
 
+        total_found = len(nsm_rows)
         if progress_cb:
-            progress_cb(f"Google Drive .nsm 후보 {len(nsm_rows)}개 탐색 완료 — 경로 및 HARR 푸터 분석 중...")
+            mode_lbl = "8스레드 병렬 HARR 푸터 분석" if peek_harr else "고속 목록 정리"
+            progress_cb(f"Google Drive .nsm 후보 {total_found:,}개 탐색 완료 — {mode_lbl} 중...")
+        if status_cb:
+            status_cb(0, total_found, f".nsm {total_found:,}개 발견 — {'병렬 HARR 푸터 분석' if peek_harr else '고속 목록 정리'} 중...")
 
-        results = []
-        for idx, f in enumerate(nsm_rows):
+        def _fast_folder_path(pid: str) -> str:
+            if not pid:
+                return "/"
+            if pid in resolved_paths:
+                return resolved_paths[pid]
+            if not peek_harr:
+                cached = self.db.get_cached_folder(pid)
+                if cached and cached.get("full_path"):
+                    resolved_paths[pid] = cached["full_path"]
+                    return cached["full_path"]
+                return "/"
+            return self.resolve_folder_path(pid)
+
+        def _build_entry(f: dict) -> dict:
+            if cancel_check and cancel_check():
+                raise JobCancelledError("사용자에 의해 스캔이 취소되었습니다.")
             sz = int(f.get("size", 0) or 0)
             pid = (f.get("parents") or [""])[0]
-            folder_path = self.resolve_folder_path(pid) if pid else "/"
+            folder_path = _fast_folder_path(pid)
             if peek_harr and sz >= 50:
                 try:
                     harr = self.peek_harr_footer(f["id"], sz, f["name"])
+                except JobCancelledError:
+                    raise
                 except Exception as e:
                     harr = parse_harr_footer_bytes(b"", sz, f["name"])
                     harr.recover_reason = f"푸터 조회 실패: {str(e)[:80]}"
+            elif not peek_harr:
+                harr = self._estimate_harr_fast(f["name"], sz)
             else:
                 harr = parse_harr_footer_bytes(b"", sz, f["name"])
 
-            results.append({
+            return {
                 "source_type": "gdrive",
                 "file_id": f["id"],
                 "drive_id": drive_id or f.get("driveId", ""),
@@ -581,10 +668,36 @@ class GoogleDriveClient:
                 "size": sz,
                 "modified_time": f.get("modifiedTime", ""),
                 "harr": harr.to_dict(),
-            })
-            if progress_cb and (idx + 1) % 25 == 0:
-                progress_cb(f"Google Drive 푸터 분석 {idx + 1}/{len(nsm_rows)}...")
-        return results
+            }
+
+        if not peek_harr or total_found <= 1:
+            results = [_build_entry(f) for f in nsm_rows]
+            if status_cb:
+                status_cb(total_found, total_found, f"고속 스캔 완료 ({total_found:,}건)")
+            return results
+
+        # Parallel Range HARR footer peeking (8 workers with custom client_id, 2 workers on shared)
+        workers = 8 if self.get_config_status().get("has_custom_client_id") else 2
+        results_by_idx: list[dict | None] = [None] * total_found
+        done_cnt = 0
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            fut_map = {ex.submit(_build_entry, f): i for i, f in enumerate(nsm_rows)}
+            for fut in as_completed(fut_map):
+                if cancel_check and cancel_check():
+                    for pending in fut_map:
+                        pending.cancel()
+                    raise JobCancelledError("사용자에 의해 스캔이 취소되었습니다.")
+                idx = fut_map[fut]
+                results_by_idx[idx] = fut.result()
+                done_cnt += 1
+                if done_cnt % 25 == 0 or done_cnt == total_found:
+                    pct = (done_cnt / total_found) * 100.0 if total_found else 100.0
+                    msg = f"Google Drive 병렬 푸터 분석 {done_cnt:,}/{total_found:,} ({pct:.1f}%)..."
+                    if progress_cb:
+                        progress_cb(msg)
+                    if status_cb:
+                        status_cb(done_cnt, total_found, msg)
+        return [r for r in results_by_idx if r is not None]
 
     def find_sibling_head(self, parent_id: str, drive_id: str, extensions: tuple[str, ...]) -> bytes | None:
         """Fetch first 512KB of an intact sibling file in the same Google Drive folder via HTTP Range."""

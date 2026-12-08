@@ -1,5 +1,5 @@
 /* ==========================================================================
-   NSM Recovery Hub v2.3.0 — Strict CSP Frontend Controller
+   NSM Recovery Hub v2.4.2 — Strict CSP Frontend Controller
    ========================================================================== */
 (() => {
   'use strict';
@@ -45,7 +45,7 @@
     return `${(n / Math.pow(1024, idx)).toFixed(idx >= 2 ? 2 : 0)} ${units[idx]}`;
   }
 
-  const CLIENT_VERSION = document.querySelector('meta[name="app-version"]')?.getAttribute('content') || '2.4.1';
+  const CLIENT_VERSION = document.querySelector('meta[name="app-version"]')?.getAttribute('content') || '2.4.2';
   const PAGE_SIZE = 100;
   const $ = (id) => document.getElementById(id);
 
@@ -321,6 +321,14 @@
       const lastNas = (data.recent_scans || []).find((s) => s.source_type === 'nas' && s.status === 'completed');
       if (lastNas) loadScanDetail(lastNas.id, 'nas');
     }
+    if (!state.gdrivePendingScanId) {
+      const activeGd = (data.recent_scans || []).find((s) => s.source_type === 'gdrive' && (s.status === 'running' || s.status === 'queued'));
+      if (activeGd) {
+        state.gdrivePendingScanId = activeGd.id;
+        $('btnGdriveCancelScan')?.classList.remove('hidden');
+        checkPendingGdriveScan();
+      }
+    }
     if (!state.gdriveScan) {
       const lastGd = (data.recent_scans || []).find((s) => s.source_type === 'gdrive' && s.status === 'completed');
       if (lastGd) loadScanDetail(lastGd.id, 'gdrive');
@@ -461,8 +469,11 @@
     if (!sc || !tbody) return;
 
     const truncTxt = sc.summary?.truncated ? ' (최대치 도달)' : '';
+    const modeTag = !isNas && sc.summary && 'peek_harr' in sc.summary
+      ? (sc.summary.peek_harr ? ' [정밀 HARR]' : ' [고속 목록]')
+      : '';
     $(isNas ? 'nasScanSummaryText' : 'gdriveScanSummaryText').textContent =
-      `${sc.target} · 총 ${sc.total_nsm}개${truncTxt} (${formatBytes(sc.total_bytes)}) | 복구가능 ${sc.recoverable_cnt}개 · 불가 ${sc.unrecoverable_cnt}개 (${sc.finished_kst || sc.started_kst || ''})`;
+      `${sc.target}${modeTag} · 총 ${sc.total_nsm}개${truncTxt} (${formatBytes(sc.total_bytes)}) | 복구가능 ${sc.recoverable_cnt}개 · 불가 ${sc.unrecoverable_cnt}개 (${sc.finished_kst || sc.started_kst || ''})`;
 
     const filtered = getFilteredScanItems(sourceType);
     const selSet = isNas ? state.nasSelectedSet : state.gdriveSelectedSet;
@@ -499,14 +510,15 @@
       const key = keyFn(it);
       const checked = selSet.has(key) ? 'checked' : '';
       const recBadge = h.recoverable
-        ? `<span class="status-badge status-ok">복구 가능 (${escapeHtml(h.category)})</span>`
+        ? `<span class="status-badge status-ok">${h.harr_valid === false ? '복구 후보' : '복구 가능'} (${escapeHtml(h.category)})</span>`
         : `<span class="status-badge status-unrec">불가 · ${escapeHtml(h.recover_reason || '암호화')}</span>`;
+      const encText = (h.harr_valid === false && h.recoverable) ? '복구 시 판독' : formatBytes(h.enc_len || 0);
       return `<tr>
         <td><input type="checkbox" class="${chkClass}" value="${escapeHtml(key)}" ${checked}></td>
         <td class="mono-cell">${escapeHtml(it.path)}</td>
         <td><code>${escapeHtml(h.orig_ext || '?')}</code> (${escapeHtml(h.category || '-')})</td>
         <td>${formatBytes(it.size)}</td>
-        <td>${formatBytes(h.enc_len || 0)}</td>
+        <td>${encText}</td>
         <td>${recBadge}</td>
       </tr>`;
     }).join('');
@@ -641,28 +653,42 @@
   async function scanGdrive() {
     const driveId = $('gdriveDriveSelect').value;
     const btn = $('btnGdriveScan');
+    const peekHarr = $('gdriveScanModeSelect')?.value === 'deep';
     btn.disabled = true;
     btn.textContent = '⏳ 백그라운드 스캔 요청 중...';
     try {
-      const maxItems = Number($('gdriveMaxItemsSelect')?.value || 500);
+      const maxItems = Number($('gdriveMaxItemsSelect')?.value || 20000);
       const res = await apiFetch('/api/gdrive/scan', {
         method: 'POST',
         body: {
           drive_id: driveId,
           folder_id: state.gdriveFolderId === 'root' ? '' : state.gdriveFolderId,
           folder_name: state.gdriveFolderLabel,
-          peek_harr: true,
+          peek_harr: peekHarr,
           max_items: maxItems,
         },
       });
       state.gdrivePendingScanId = res.scan_id;
-      showToast('☁️ Google Drive 스캔을 백그라운드에 등록했습니다.');
+      $('btnGdriveCancelScan')?.classList.remove('hidden');
+      const modeLabel = peekHarr ? '정밀 HARR(8배 병렬)' : '고속 목록';
+      showToast(`☁️ Google Drive ${modeLabel} 스캔을 시작했습니다.`);
       checkPendingGdriveScan();
     } catch (e) {
       showToast(`❌ 스캔 요청 실패: ${e.message}`);
     } finally {
       btn.disabled = false;
-      btn.textContent = '🔍 Google Drive .nsm 정밀 스캔';
+      btn.textContent = '🔍 Google Drive .nsm 스캔';
+    }
+  }
+
+  async function cancelGdriveScan() {
+    if (!state.gdrivePendingScanId) return;
+    try {
+      await apiFetch(`/api/scans/${encodeURIComponent(state.gdrivePendingScanId)}/cancel`, { method: 'POST' });
+      showToast('⏹️ Google Drive 스캔 중지 요청을 전송했습니다.');
+      checkPendingGdriveScan();
+    } catch (e) {
+      showToast(`❌ 스캔 중지 실패: ${e.message}`);
     }
   }
 
@@ -673,15 +699,25 @@
       const sc = res.scan;
       if (sc.status === 'completed') {
         state.gdrivePendingScanId = null;
+        $('btnGdriveCancelScan')?.classList.add('hidden');
         state.gdriveScan = sc;
         initScanSelection('gdrive', sc);
         renderGdriveScanTable();
-        showToast(`✅ Google Drive 스캔 완료: ${sc.total_nsm}개 .nsm 발견`);
+        showToast(`✅ Google Drive 스캔 완료: ${sc.total_nsm.toLocaleString()}개 .nsm 발견`);
+      } else if (sc.status === 'cancelled') {
+        state.gdrivePendingScanId = null;
+        $('btnGdriveCancelScan')?.classList.add('hidden');
+        $('gdriveScanSummaryText').textContent = `⏹️ Google Drive 스캔이 사용자 요청으로 중지되었습니다. (${sc.finished_kst || sc.started_kst})`;
+        showToast('⏹️ Google Drive 스캔이 중지되었습니다.');
       } else if (sc.status === 'failed') {
         state.gdrivePendingScanId = null;
+        $('btnGdriveCancelScan')?.classList.add('hidden');
+        $('gdriveScanSummaryText').textContent = `❌ Google Drive 스캔 실패: ${sc.error || '알 수 없는 오류'}`;
         showToast(`❌ Google Drive 스캔 오류: ${sc.error}`);
       } else {
-        $('gdriveScanSummaryText').textContent = `⏳ Google Drive 스캔 및 Range HARR 푸터 해독 진행 중... (${sc.started_kst})`;
+        $('btnGdriveCancelScan')?.classList.remove('hidden');
+        const stage = sc.summary?.stage || 'Google Drive 스캔 진행 중...';
+        $('gdriveScanSummaryText').textContent = `⏳ ${stage} (${sc.started_kst})`;
       }
     } catch {}
   }
@@ -1017,6 +1053,7 @@
       loadGdriveFolders($('gdriveDriveSelect').value, 'root');
     });
     $('btnGdriveScan')?.addEventListener('click', scanGdrive);
+    $('btnGdriveCancelScan')?.addEventListener('click', cancelGdriveScan);
     $('gdriveCategoryPills')?.addEventListener('click', (e) => {
       const p = e.target.closest('[data-gd-cat]');
       if (!p) return;
