@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import configparser
+from datetime import datetime, timezone
 import hashlib
 import json
 import os
+import re
 import subprocess
 import threading
 import time
@@ -145,13 +147,30 @@ class GoogleDriveClient:
             self._cfg_cache_val = None
         return {"updated_remotes": updated, "backup": str(bak_path)}
 
+    @staticmethod
+    def _token_expiry_remaining_sec(tok: dict) -> float:
+        """Parse RFC3339 token expiry (including Go 9-digit nanoseconds) and return seconds remaining."""
+        exp = str(tok.get("expiry") or "").strip()
+        if not exp:
+            return -1.0
+        # Trim sub-second precision to 6 digits for Python <3.11 compatibility and normalize trailing Z
+        exp_norm = re.sub(r"\.(\d{6})\d+", r".\1", exp)
+        if exp_norm.endswith("Z"):
+            exp_norm = exp_norm[:-1] + "+00:00"
+        try:
+            dt = datetime.fromisoformat(exp_norm)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return dt.timestamp() - time.time()
+        except Exception:
+            return -1.0
+
     def _get_access_token(self, force_refresh: bool = False) -> str:
-        """Read valid access_token from rclone.conf, invoking rclone refresh if expired."""
+        """Read valid access_token from rclone.conf using expiry check first, invoking fast rclone refresh only when expired."""
         with self._lock:
             if not self.conf_path.is_file():
                 raise RuntimeError(f"rclone.conf 없음: {self.conf_path}")
 
-            now = time.time()
             cp = configparser.ConfigParser(interpolation=None)
             cp.optionxform = str
             cp.read(str(self.conf_path), encoding="utf-8")
@@ -161,22 +180,39 @@ class GoogleDriveClient:
             if not sec_name:
                 raise RuntimeError("rclone.conf에 Google Drive 섹션이 없습니다.")
 
-            need_refresh = force_refresh or (now - self._last_refresh_ts > 2400)
+            need_refresh = force_refresh
             if not need_refresh:
                 try:
                     tok = json.loads(cp[sec_name].get("token", "{}"))
                     if not tok.get("access_token"):
                         need_refresh = True
+                    else:
+                        rem_sec = self._token_expiry_remaining_sec(tok)
+                        if rem_sec >= 120.0:
+                            # Token is provably valid in rclone.conf -> avoid 30s subprocess stall on cold start!
+                            self._last_refresh_ts = time.time()
+                            return tok["access_token"]
+                        elif rem_sec >= 0.0:
+                            need_refresh = True
+                        elif time.time() - self._last_refresh_ts > 2400:
+                            need_refresh = True
                 except Exception:
                     need_refresh = True
 
             if need_refresh:
-                cmd = [RCLONE_BIN, "about", f"{sec_name}:", "--config", str(self.conf_path), "--timeout", "20s"]
+                cmd = [
+                    RCLONE_BIN, "about", f"{sec_name}:",
+                    "--config", str(self.conf_path),
+                    "--retries", "1",
+                    "--low-level-retries", "1",
+                    "--timeout", "10s",
+                    "--contimeout", "8s",
+                ]
                 try:
-                    subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+                    subprocess.run(cmd, capture_output=True, text=True, timeout=18)
                     cp.read(str(self.conf_path), encoding="utf-8")
                     self._last_refresh_ts = time.time()
-                except FileNotFoundError:
+                except (FileNotFoundError, subprocess.TimeoutExpired):
                     self._last_refresh_ts = time.time()
 
             tok_raw = cp[sec_name].get("token", "{}")
@@ -293,7 +329,10 @@ class GoogleDriveClient:
 
     def list_folders(self, drive_id: str = "", parent_id: str = "root") -> list[dict]:
         """List direct child folders inside Personal Drive or a Shared Drive."""
-        pid = parent_id or (drive_id if drive_id else "root")
+        if drive_id and (not parent_id or parent_id == "root"):
+            pid = drive_id
+        else:
+            pid = parent_id or "root"
         q = f"'{pid}' in parents and mimeType = 'application/vnd.google-apps.folder' and trashed = false"
         params = {
             "q": q,

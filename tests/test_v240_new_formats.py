@@ -238,6 +238,47 @@ class TestV240NewFormats(unittest.TestCase):
         rl = subprocess.run([seven_z, "l", str(out_7z)], check=True, capture_output=True, text=True)
         self.assertIn("b_second.txt", rl.stdout)
 
+    def test_v241_gdrive_shared_root_expiry_and_max_items(self) -> None:
+        from datetime import datetime, timedelta, timezone
+        import json
+        from unittest.mock import MagicMock, patch
+        from app.db import Database
+        from app.gdrive_client import GoogleDriveClient
+        from app.main import GdriveScanRequest
+
+        # 1) max_items=50000 accepted (matches UI dropdown)
+        req = GdriveScanRequest(drive_id="0ACXZlocPxUjoUk9PVA", max_items=50000)
+        self.assertEqual(req.max_items, 50000)
+
+        # 2) Valid expiry in rclone.conf skips rclone subprocess even on cold start (_last_refresh_ts == 0)
+        future_exp = (datetime.now(timezone.utc) + timedelta(minutes=30)).isoformat()
+        conf_p = self.tmp / "rclone.conf"
+        conf_p.write_text(
+            "[gdrive_personal]\n"
+            "type = drive\n"
+            f"token = {json.dumps({'access_token': 'fresh_tok_123', 'expiry': future_exp})}\n",
+            encoding="utf-8",
+        )
+        db = Database(self.tmp / "test.db")
+        gd = GoogleDriveClient(db, conf_path=conf_p)
+        with patch("app.gdrive_client.subprocess.run") as mock_sub:
+            tok = gd._get_access_token()
+            self.assertEqual(tok, "fresh_tok_123")
+            mock_sub.assert_not_called()
+
+        # 3) Shared Drive root folder query maps parent_id='root' -> drive_id
+        captured_params: dict = {}
+        def fake_req(method, url, **kwargs):
+            captured_params.update(kwargs.get("params") or {})
+            m = MagicMock()
+            m.json.return_value = {"files": [{"id": "f1", "name": "공유폴더A"}]}
+            return m
+        gd._request = fake_req  # type: ignore[method-assign]
+        res = gd.list_folders(drive_id="0ACXZlocPxUjoUk9PVA", parent_id="root")
+        self.assertEqual(len(res), 1)
+        self.assertIn("'0ACXZlocPxUjoUk9PVA' in parents", captured_params["q"])
+        self.assertNotIn("'root' in parents", captured_params["q"])
+
 
 if __name__ == "__main__":
     unittest.main()

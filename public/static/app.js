@@ -45,7 +45,7 @@
     return `${(n / Math.pow(1024, idx)).toFixed(idx >= 2 ? 2 : 0)} ${units[idx]}`;
   }
 
-  const CLIENT_VERSION = document.querySelector('meta[name="app-version"]')?.getAttribute('content') || '2.4.0';
+  const CLIENT_VERSION = document.querySelector('meta[name="app-version"]')?.getAttribute('content') || '2.4.1';
   const PAGE_SIZE = 100;
   const $ = (id) => document.getElementById(id);
 
@@ -517,7 +517,13 @@
 
   async function startRecoveryJob(sourceType, onlySelected) {
     const sc = sourceType === 'nas' ? state.nasScan : state.gdriveScan;
-    if (!sc) return showToast('먼저 스캔을 실행해 주세요.');
+    if (!sc) {
+      if (sourceType === 'gdrive' && !onlySelected) {
+        showToast('🔍 Google Drive 스캔 결과가 없어 현재 선택 영역을 먼저 스캔합니다. 스캔 완료 후 복구를 눌러 주세요.', 4500);
+        return scanGdrive();
+      }
+      return showToast('먼저 [.nsm 정밀 스캔] 버튼을 눌러 대상을 조회해 주세요.', 4000);
+    }
     const mode = $(sourceType === 'nas' ? 'nasModeSelect' : 'gdriveModeSelect').value;
     const cleanup = $(sourceType === 'nas' ? 'nasCleanupSelect' : 'gdriveCleanupSelect').value;
     const btnAll = $(sourceType === 'nas' ? 'btnNasRecoverAll' : 'btnGdriveRecoverAll');
@@ -582,7 +588,9 @@
         },
       });
       const skipTxt = res.skipped_already_done > 0 ? ` · 기완료 ${res.skipped_already_done}개 제외` : '';
-      showToast(`🚀 복구 작업 등록 완료 (${res.queued_items}개 파일${skipTxt})`);
+      showToast(`🚀 복구 작업 등록 완료 (${res.queued_items}개 파일${skipTxt})`, 4000);
+      document.querySelectorAll('.tab-btn').forEach((b) => b.classList.toggle('active', b.dataset.tab === 'jobsTab'));
+      document.querySelectorAll('.tab-pane').forEach((p) => p.classList.toggle('active', p.id === 'jobsTab'));
       refreshStatus();
     } catch (e) {
       showToast(`❌ 작업 등록 실패: ${e.message}`);
@@ -595,6 +603,7 @@
 
   // --- Google Drive (plex001) Actions ---
   async function loadGdriveDrives() {
+    const chips = $('gdriveFolderChips');
     try {
       const data = await apiFetch('/api/gdrive/drives');
       const sel = $('gdriveDriveSelect');
@@ -605,8 +614,15 @@
       }
       if (data.ok) {
         loadGdriveFolders(sel.value, 'root');
+      } else if (chips) {
+        const msg = data.error || (data.rate_limited ? 'Google API 쿼터 쿨다운 대기 중 (잠시 후 새로고침)' : 'Google Drive 설정 미완료');
+        chips.innerHTML = `<span class="muted-text">⚠️ ${escapeHtml(msg)}</span>`;
       }
-    } catch {}
+    } catch (e) {
+      if (chips) {
+        chips.innerHTML = `<span class="muted-text">⚠️ 드라이브 조회 지연/오류 (${escapeHtml(e.message)}) — 상단 [↻ 드라이브 새로고침]을 눌러 주세요.</span>`;
+      }
+    }
   }
 
   async function loadGdriveFolders(driveId, parentId) {
@@ -904,6 +920,12 @@
         document.querySelectorAll('.tab-pane').forEach((p) => p.classList.remove('active'));
         btn.classList.add('active');
         document.getElementById(btn.dataset.tab)?.classList.add('active');
+        if (btn.dataset.tab === 'gdriveTab') {
+          const sel = $('gdriveDriveSelect');
+          if (sel && sel.options.length <= 1) {
+            loadGdriveDrives();
+          }
+        }
       });
     });
 

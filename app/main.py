@@ -60,7 +60,7 @@ class GdriveScanRequest(BaseModel):
     folder_id: str = ""
     folder_name: str = "/"
     peek_harr: bool = True
-    max_items: int = Field(default=500, ge=1, le=20000)
+    max_items: int = Field(default=500, ge=1, le=50000)
 
 
 class RecoverStartRequest(BaseModel):

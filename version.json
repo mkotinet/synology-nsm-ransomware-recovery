@@ -1,25 +1,25 @@
 {
-  "version": "2.4.0",
-  "build": "20261206-01",
-  "released_at": "2026-12-06 20:10 KST",
+  "version": "2.4.1",
+  "build": "20261208-01",
+  "released_at": "2026-12-08 18:45 KST",
   "name": "NSM 랜섬웨어 자동 복구 허브 (NSM Recovery Hub)",
-  "title": "NSM Recovery Hub v2.4.0 — ISO/UDF·APK(v1+v2 재서명)·PyInstaller EXE·HEIC·7z 말단헤더 & WMV/AVI/MKV 고도화",
-  "releaseNotes": "미지원 확장자 실물 포렌식 결과를 반영해 ISO9660/UDF 부팅 재패키징, APK v1+v2(RSA-2048) 자체 서명 복원, PyInstaller/SFX EXE 아카이브 구출, HEIC 모션포토·프리뷰 추출, 7z 32B 시그니처 헤더 재합성, WMV WMAv2 동적 block_align 프로브, AVI DIV3/MP43 프로브, MKV 자매 CodecPrivate 이식 및 5.1ch AAC 프로브를 탑재했습니다.",
+  "title": "NSM Recovery Hub v2.4.1 — Google Drive 스캔·복구 버튼 5대 버그 수정 & Win11 ISO xorriso 호환 패치",
+  "releaseNotes": "Google Drive 스캔 상한 50,000건 일치(422 해소), 공유드라이브 루트 폴더 매핑 수정, 토큰 expiry 우선 검증으로 30초 502 블로킹 제거, 미스캔 상태 복구 클릭 시 자동 스캔 유도 및 작업 탭 자동 전환, Debian 13 xorriso -udf 호환 패치를 적용했습니다.",
   "features": [
     {
+      "icon": "☁️",
+      "title": "Google Drive 공유드라이브 루트 매핑 · 50,000건 스캔 · 502 타임아웃 해소",
+      "desc": "공유드라이브(단민이공유방) 선택 시 실제 공유드라이브 루트 폴더를 정상 조회하고, rclone.conf 토큰 만료시각(expiry) 우선 판별로 불필요한 30초 rclone 블로킹을 제거했습니다."
+    },
+    {
+      "icon": "⚡",
+      "title": "Google Drive 복구 버튼 자동 스캔 유도 & 작업 탭 즉시 전환",
+      "desc": "스캔 전 복구 버튼 클릭 시 자동 스캔을 시작하고, 복구 작업 등록 완료 시 작업 큐 & 로그 탭으로 자동 전환하며 API/쿨다운 오류를 화면에 명시합니다."
+    },
+    {
       "icon": "💿",
-      "title": "ISO9660·UDF 부팅 이미지 & APK v1+v2 재서명 & PyInstaller/SFX EXE 구출",
-      "desc": "4KB 암호화 ISO의 System Area 제로 패딩 복원, 256KB UDF ISO의 7z 추출 + xorriso 부팅 재패키징, AndroidManifest+DEX 생존 APK의 v1+v2 재서명, PyInstaller/SFX 내장 아카이브 구출을 지원합니다."
-    },
-    {
-      "icon": "🖼️",
-      "title": "HEIC 모션포토/프리뷰 복구 & 7z 말단 헤더 재합성",
-      "desc": "HEIC 내부 평문 모션포토 MP4 키프레임 및 내장 JPEG 프리뷰를 구출하고, 7z 말단 EncodedHeader로부터 32B SignatureHeader를 재합성해 내부 목록 확인 및 생존 솔리드 블록 추출을 수행합니다."
-    },
-    {
-      "icon": "🎬",
-      "title": "WMV WMAv2 동적 block_align · AVI DIV3 프로브 · MKV 자매 CodecPrivate 이식",
-      "desc": "WMV 인강 오디오 block_align 자동 탐지, AVI DIV3/MP43 FourCC 동적 프로브, MKV 자매 에피소드 CodecPrivate 이식 및 5.1ch AAC 프로브, Immich 파생 캐시(encoded-video) 스캔 제외를 적용했습니다."
+      "title": "Debian 13 xorriso Win11 ISO 리마스터 호환 패치",
+      "desc": "xorriso -as mkisofs의 미지원 -udf 플래그를 제거하고 ISO9660 Level 3 + Joliet + RockRidge + UEFI/BIOS 부트 옵션으로 호환성을 확보했습니다."
     }
   ]
 }

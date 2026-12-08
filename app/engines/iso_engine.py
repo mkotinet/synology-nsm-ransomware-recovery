@@ -125,8 +125,13 @@ def recover_and_verify_iso(
         )
 
         if xorriso or mkisofs:
-            base_cmd = [xorriso, "-as", "mkisofs"] if xorriso else [mkisofs]
-            common_opts = ["-iso-level", "3", "-udf", "-allow-limited-size", "-J", "-joliet-long", "-V", vol_id]
+            if xorriso:
+                base_cmd = [xorriso, "-as", "mkisofs"]
+                # xorriso -as mkisofs supports ISO9660 Level 3 (>4GB files) + Joliet + RockRidge, NOT -udf
+                common_opts = ["-iso-level", "3", "-J", "-joliet-long", "-r", "-V", vol_id]
+            else:
+                base_cmd = [mkisofs]
+                common_opts = ["-iso-level", "3", "-udf", "-allow-limited-size", "-J", "-joliet-long", "-V", vol_id]
             boot_cmds: list[tuple[list[str], str]] = []
             if bios_boot and uefi_boot:
                 boot_cmds.append((
