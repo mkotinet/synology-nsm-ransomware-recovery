@@ -152,8 +152,83 @@ def recover_and_verify_text(
             if not m_cue:
                 raise UnrecoverableFormatError(".vtt 타임코드 블록을 찾을 수 없습니다.")
             out_text = "WEBVTT\n\n" + norm[m_cue.start(1):]
+    elif ext == ".rtf":
+        if norm.lstrip().startswith("{\\rtf"):
+            out_text = norm
+        else:
+            m_rtf = re.search(r"\\(?:pard|par|sect|fs\d+|f\d+|u-?\d+|'[0-9a-fA-F]{2}|[a-z]{2,12}\b)", norm)
+            if not m_rtf:
+                raise UnrecoverableFormatError(".rtf 제어어(\\\\par/\\\\pard 등)를 찾을 수 없습니다.")
+            body = norm[m_rtf.start():]
+            out_text = (
+                "{\\rtf1\\ansi\\ansicpg949\\deff0"
+                "{\\fonttbl{\\f0\\fnil\\fcharset129 Malgun Gothic;}}"
+                "\\viewkind4\\uc1\\pard " + body
+            )
+        # Balance unescaped braces cleanly so Word / WordPad / TextEdit opens without syntax errors
+        depth = 0
+        balanced = []
+        i_ch = 0
+        n_ch = len(out_text)
+        while i_ch < n_ch:
+            ch = out_text[i_ch]
+            if ch == "\\" and i_ch + 1 < n_ch:
+                balanced.append(out_text[i_ch : i_ch + 2])
+                i_ch += 2
+                continue
+            if ch == "{":
+                depth += 1
+                balanced.append(ch)
+            elif ch == "}":
+                if depth > 1:
+                    depth -= 1
+                    balanced.append(ch)
+                elif depth == 1 and i_ch >= n_ch - 4:
+                    depth -= 1
+                    balanced.append(ch)
+                # Drop unmatched extra closing brace in the middle of carved body
+            else:
+                balanced.append(ch)
+            i_ch += 1
+        if depth > 0:
+            balanced.append("}" * depth)
+        out_text = "".join(balanced)
+    elif ext in (".mht", ".mhtml"):
+        if "MIME-Version:" in norm[:512] and "Content-Type:" in norm[:1024]:
+            out_text = norm
+        else:
+            m_b = re.search(r"^--([A-Za-z0-9_=\.\-]{6,70})\s*$", norm, re.MULTILINE)
+            if m_b:
+                boundary = m_b.group(1)
+                out_text = (
+                    "MIME-Version: 1.0\n"
+                    f'Content-Type: multipart/related; boundary="{boundary}"\n\n'
+                    + norm[m_b.start():]
+                )
+            else:
+                m_h = re.search(r"<(?:html|body|div|table|p)\b", norm, re.IGNORECASE)
+                out_text = norm[m_h.start():] if m_h else norm
+    elif ext in (".html", ".htm"):
+        low_n = norm.lower()
+        if "<html" in low_n[:2048] or "<!doctype" in low_n[:2048]:
+            out_text = norm
+        else:
+            m_tag = re.search(r"<[a-zA-Z!][a-zA-Z0-9]*[\s>]", norm)
+            body = norm[m_tag.start():] if m_tag else norm
+            out_text = '<!DOCTYPE html><html><head><meta charset="utf-8"></head><body>\n' + body
+            if "</body>" not in out_text.lower():
+                out_text += "\n</body></html>\n"
+    elif ext == ".moti":
+        if norm.lstrip().startswith("<?xml") or norm.lstrip().startswith("<ozml"):
+            out_text = norm
+        else:
+            m_tag = re.search(r"<[A-Za-z_][A-Za-z0-9_:-]*[\s>]", norm)
+            body = norm[m_tag.start():] if m_tag else norm
+            out_text = '<?xml version="1.0" encoding="UTF-8"?>\n<ozml version="5.0">\n' + body
+            if "</ozml>" not in out_text.lower():
+                out_text += "\n</ozml>\n"
     else:
-        # Generic plaintext (.txt, .csv, .md, .m3u, .m3u8, .nfo, .ini, .json, .xml, .yaml, .yml)
+        # Generic plaintext (.txt, .csv, .md, .m3u, .m3u8, .nfo, .ini, .json, .xml, .yaml, .yml, .log, .js, .css, .reg, .cfg, .py)
         # Trim incomplete partial first line only if enc_len > 0 and multi-line content follows cleanly
         lines = norm.split("\n")
         if enc_len > 0 and len(lines) > 1 and ext not in (".json", ".xml"):

@@ -1,25 +1,25 @@
 {
-  "version": "2.4.2",
-  "build": "20261208-02",
-  "released_at": "2026-12-08 19:30 KST",
+  "version": "2.5.0",
+  "build": "20261212-01",
+  "released_at": "2026-12-12 08:00 KST",
   "name": "NSM 랜섬웨어 자동 복구 허브 (NSM Recovery Hub)",
-  "title": "NSM Recovery Hub v2.4.2 — Google Drive 초고속 스캔(1만건 ~40초) · 8스레드 병렬 HARR · 실시간 진행률 & 스캔 중지",
-  "releaseNotes": "Google Drive 대용량(1만 건+) 스캔이 단일 스레드 1.2 TPS로 수 시간 정체되던 병목을 근본 해결했습니다. 기본 고속 목록 스캔(수십 초 완료, 복구 시 자동 HARR 푸터 판독), 개인 OAuth 8.0 TPS 자동 가속 및 8스레드 병렬 정밀 스캔, 실시간 진행 단계 표시, 스캔 중지 버튼 및 새로고침 시 진행 중 스캔 자동 연결을 지원합니다.",
+  "title": "NSM Recovery Hub v2.5.0 — 복원 즉시 중지·이어하기 & 10트랙 전 포맷(ISO·DMG·닌텐도·APK·PDF·문서·미디어) 대폭 고도화",
+  "releaseNotes": "복원 실행 중 어디서든 즉시 중지(프로세스 그룹 0.2초 선점 종료·임시파일 정리) 및 중단 지점 이어하기를 도입하고, 최근 작업 로그·실파일 포렌식에서 도출된 10개 트랙(Google Drive 조기 절단 자동 이어받기, UDF ISO/macOS DMG, 닌텐도 Switch XCI→NSP/NSP 재조립, 안드로이드 APK Binary AXML 매니페스트 역합성·XAPK 번들, PDF 6대 버그·오피스·EPUB·RTF·TIFF, ALZip EGG·Data Descriptor ZIP, Headerless MP4·MKV 자매 CodecPrivate/7.1ch AAC, M4A Faststart, 푸터 누락 .nsm 자동 추론)을 전면 고도화했습니다.",
   "features": [
     {
-      "icon": "⚡",
-      "title": "Google Drive 고속 목록 스캔 기본 탑재 (1만 건 ~40초)",
-      "desc": "스캔 시 파일당 Range HTTP 호출 없이 전체 .nsm 목록과 폴더 경로를 즉시 수집하고, 실제 복구 실행 시 워커가 정확한 HARR 푸터를 자동 판독합니다."
-    },
-    {
-      "icon": "🚀",
-      "title": "개인 OAuth 8.0 TPS 자동 가속 & 8스레드 병렬 정밀 HARR 스캔",
-      "desc": "개인 Google OAuth Client ID 연동 환경에서 TPS 한도를 자동 8.0으로 확장(최대 20 TPS)하고, 정밀 스캔 모드 시 8스레드 병렬 Range 푸터 분석과 40페이지 벌크 폴더 경로 캐싱을 수행합니다."
-    },
-    {
       "icon": "⏹️",
-      "title": "실시간 스캔 진행 단계 표시 · 스캔 중지 버튼 · 새로고침 자동 재연결",
-      "desc": "스캔 중 탐색 건수·진행률(%)을 실시간 표시하고 언제든 [⏹️ 스캔 중지]로 안전하게 취소할 수 있으며, 페이지 새로고침 후에도 실행 중인 스캔에 자동 연결됩니다."
+      "title": "복원 즉시 중지(4대 UI 버튼 + 0.2초 선점 종료) & 중단 지점 이어하기",
+      "desc": "상단 Hero 카드·접힌 요약바·NAS/GDrive 실행 카드·작업 큐 전체 중지에서 즉시 복원을 중단할 수 있으며, 하위 ffmpeg/7z/xorriso 프로세스 그룹을 즉시 정리하고 미처리 잔여 파일은 [▶ 이어하기]로 재개합니다."
+    },
+    {
+      "icon": "💿",
+      "title": "ISO·IMG·macOS DMG, 닌텐도 Switch(XCI/NSP), 안드로이드 APK·XAPK 복구 고도화",
+      "desc": "UDF VRS 합성·7z -tiso 검증 수정·DMG koly/blkx 복구, XCI→NSP SHA-256 무손실 변환·NSP .cnmt.xml 재조립, APK Binary AXML 매니페스트 역합성+v1/v2 재서명 및 XAPK 번들 복구를 지원합니다."
+    },
+    {
+      "icon": "📄",
+      "title": "문서 전 종(PDF 6대 버그·XLSM/XLSB/ODF/OLE2·EPUB·RTF·TIFF) & EGG·ZIP·미디어 고도화",
+      "desc": "Google Drive 조기 절단 자동 이어받기, PDF 스트림 인지 스캐너·NullObject 방어·이미지 XObject 카빙, ALZip EGG→ZIP, Data Descriptor ZIP, Headerless MP4 NAL 카빙, MKV 자매 CodecPrivate 수정·7.1ch AAC, M4A Faststart 및 푸터 누락 .nsm 자동 추론을 탑재했습니다."
     }
   ]
 }

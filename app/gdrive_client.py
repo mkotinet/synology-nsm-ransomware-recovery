@@ -7,11 +7,13 @@ import configparser
 from datetime import datetime, timezone
 import hashlib
 import json
+import math
 import os
 import re
 import subprocess
 import threading
 import time
+from collections import Counter
 from pathlib import Path
 from typing import Callable
 
@@ -238,7 +240,31 @@ class GoogleDriveClient:
             return 8.0
         return max(0.3, min(20.0, raw_tps))
 
-    def _throttle(self) -> None:
+    @staticmethod
+    def _sleep_cancelable(sec: float, cancel_event: threading.Event | None = None) -> None:
+        if sec <= 0:
+            return
+        if cancel_event is not None:
+            if cancel_event.wait(timeout=sec):
+                raise JobCancelledError("사용자에 의해 작업이 취소되었습니다.")
+        else:
+            time.sleep(sec)
+
+    @staticmethod
+    def _shannon_entropy(data: bytes) -> float:
+        if not data:
+            return 0.0
+        n = len(data)
+        counts = Counter(data)
+        ent = 0.0
+        for c in counts.values():
+            p = c / n
+            ent -= p * math.log2(p)
+        return ent
+
+    def _throttle(self, cancel_event: threading.Event | None = None) -> None:
+        if cancel_event is not None and cancel_event.is_set():
+            raise JobCancelledError("사용자에 의해 작업이 취소되었습니다.")
         tps = self._effective_tps_limit()
         min_gap = 1.0 / tps
         wait_for = 0.0
@@ -253,7 +279,7 @@ class GoogleDriveClient:
             wait_for = target_ts - now
             self._last_req_ts = target_ts
         if wait_for > 0:
-            time.sleep(wait_for)
+            self._sleep_cancelable(wait_for, cancel_event)
 
     def _request(
         self,
@@ -267,37 +293,55 @@ class GoogleDriveClient:
         stream: bool = False,
         timeout: int = 45,
         auto_wait_cooldown: bool = False,
+        cancel_event: threading.Event | None = None,
     ) -> requests.Response:
-        """Execute Google API HTTP call with 401 token refresh + 403/429 minute-window circuit breaker."""
-        for attempt in range(4):
+        """Execute Google API HTTP call with 401 refresh, 5xx retry, 403/429 cooldown & cancel_event."""
+        last_err: Exception | None = None
+        for attempt in range(5):
+            if cancel_event is not None and cancel_event.is_set():
+                raise JobCancelledError("사용자에 의해 작업이 취소되었습니다.")
             try:
-                self._throttle()
+                self._throttle(cancel_event=cancel_event)
             except RateLimitCooldownError:
                 if auto_wait_cooldown:
                     sleep_s = max(1.0, self._cooldown_until_ts - time.time() + 1.0)
-                    time.sleep(min(sleep_s, 90.0))
+                    self._sleep_cancelable(min(sleep_s, 90.0), cancel_event)
                 else:
                     raise
 
-            token = self._get_access_token(force_refresh=(attempt > 0 and attempt == 1))
+            token = self._get_access_token(force_refresh=(attempt == 1))
             hdrs = {"Authorization": f"Bearer {token}"}
             if headers:
                 hdrs.update(headers)
 
-            resp = self._get_session().request(
-                method,
-                url,
-                params=params,
-                headers=hdrs,
-                json=json_body,
-                data=data,
-                stream=stream,
-                timeout=timeout,
-            )
+            try:
+                resp = self._get_session().request(
+                    method,
+                    url,
+                    params=params,
+                    headers=hdrs,
+                    json=json_body,
+                    data=data,
+                    stream=stream,
+                    timeout=timeout,
+                )
+            except requests.exceptions.RequestException as rexc:
+                last_err = rexc
+                if attempt < 4:
+                    self._sleep_cancelable(min(12.0, 2.0 * (attempt + 1)), cancel_event)
+                    continue
+                raise
 
             if resp.status_code == 401 and attempt == 0:
                 self._get_access_token(force_refresh=True)
                 continue
+
+            if resp.status_code in (500, 502, 503, 504):
+                last_err = requests.HTTPError(f"HTTP {resp.status_code} transient error", response=resp)
+                if attempt < 4:
+                    self._sleep_cancelable(min(15.0, 2.0 * (2 ** attempt)), cancel_event)
+                    continue
+                resp.raise_for_status()
 
             if resp.status_code in (403, 429):
                 body_text = resp.text[:400] if not stream else ""
@@ -307,8 +351,8 @@ class GoogleDriveClient:
                 self._cooldown_reason = (
                     "공용 OAuth 분당 요청 한도 초과(65초 쿨다운)" if is_minute_quota else f"Google API {resp.status_code}"
                 )
-                if auto_wait_cooldown and attempt < 2:
-                    time.sleep(wait_sec)
+                if auto_wait_cooldown and attempt < 3:
+                    self._sleep_cancelable(wait_sec, cancel_event)
                     continue
                 raise RateLimitCooldownError(
                     f"Google API {resp.status_code} 제한 — {wait_sec}초 대기 필요: {body_text[:180]}"
@@ -316,6 +360,8 @@ class GoogleDriveClient:
 
             resp.raise_for_status()
             return resp
+        if last_err is not None:
+            raise last_err
         raise RuntimeError("Google Drive API 요청 재시도 한도 초과")
 
     def get_account_and_drives(self) -> dict:
@@ -407,20 +453,184 @@ class GoogleDriveClient:
             self.db.set_cached_folder(folder_id, parts[0], "", full, now)
         return full
 
-    def peek_harr_footer(self, file_id: str, file_size: int, filename: str) -> HarrInfo:
+    def _range_get(
+        self,
+        file_id: str,
+        start: int,
+        end: int,
+        *,
+        cancel_event: threading.Event | None = None,
+    ) -> bytes:
+        """Fetch an inclusive byte range from a Drive file safely."""
+        if start < 0 or end < start:
+            return b""
+        resp = self._request(
+            "GET",
+            f"{self.DRIVE_API}/files/{file_id}",
+            params={"alt": "media", "supportsAllDrives": "true"},
+            headers={"Range": f"bytes={start}-{end}"},
+            auto_wait_cooldown=True,
+            cancel_event=cancel_event,
+        )
+        return resp.content
+
+    def peek_harr_footer(
+        self,
+        file_id: str,
+        file_size: int,
+        filename: str,
+        *,
+        cancel_event: threading.Event | None = None,
+    ) -> HarrInfo:
         """Use HTTP Range header to inspect ONLY the last 128 bytes of a remote Drive file."""
         if file_size < 50:
             return parse_harr_footer_bytes(b"", file_size, filename)
         start = max(0, file_size - 128)
-        url = f"{self.DRIVE_API}/files/{file_id}"
-        resp = self._request(
-            "GET",
-            url,
-            params={"alt": "media", "supportsAllDrives": "true"},
-            headers={"Range": f"bytes={start}-{file_size - 1}"},
-            auto_wait_cooldown=True,
+        content = self._range_get(file_id, start, file_size - 1, cancel_event=cancel_event)
+        return parse_harr_footer_bytes(content, file_size, filename)
+
+    def probe_footerless_magic(
+        self,
+        file_id: str,
+        file_size: int,
+        *,
+        cancel_event: threading.Event | None = None,
+    ) -> tuple[bool, str]:
+        """Lightweight 16KB head + 16KB tail Range probe for footerless .nsm files before full download."""
+        if file_size < 512:
+            return False, "푸터 누락 소형 파일(<512B)"
+        try:
+            head = self._range_get(file_id, 0, min(file_size - 1, 16383), cancel_event=cancel_event)
+        except JobCancelledError:
+            raise
+        except Exception:
+            return True, "사전 프로브 생략(다운로드 후 판정)"
+
+        # Byte-0 intact file magic (not encrypted at all)
+        intact_magics = (
+            b"\x1a\x45\xdf\xa3",  # MKV
+            b"RIFF",               # AVI / WAV
+            b"%PDF-",              # PDF
+            b"PK\x03\x04",         # ZIP / Office / APK / EPUB
+            b"fLaC",               # FLAC
+            b"ID3",                # MP3
+            b"\xff\xd8\xff",       # JPEG
+            b"\x89PNG\r\n\x1a\n",  # PNG
+            b"Rar!",               # RAR
+            b"7z\xbc\xaf\x27\x1c", # 7z
+            b"\xd0\xcf\x11\xe0",   # OLE2
+            b"{\\rtf",             # RTF
+            b"PFS0",               # NSP
+            b"HFS0",               # XCI
+            b"\x30\x26\xb2\x75",   # WMV/ASF
         )
-        return parse_harr_footer_bytes(resp.content, file_size, filename)
+        if (len(head) >= 12 and head[4:8] == b"ftyp") or any(head.startswith(m) for m in intact_magics):
+            return True, "바이트0 무손상 매직 감지"
+
+        tail_start = max(0, file_size - 16384)
+        try:
+            tail = self._range_get(file_id, tail_start, file_size - 1, cancel_event=cancel_event) if tail_start > 0 else b""
+        except JobCancelledError:
+            raise
+        except Exception:
+            tail = b""
+
+        mid_probe = b""
+        if file_size >= 512 * 1024 * 1024:
+            try:
+                mid_probe = self._range_get(file_id, 262144, min(file_size - 1, 262144 + 16383), cancel_event=cancel_event)
+            except JobCancelledError:
+                raise
+            except Exception:
+                mid_probe = b""
+
+        haystack = head[4096:] + mid_probe + tail
+        markers = (
+            b"moov", b"mdat", b"mvhd", b"PK\x05\x06", b"PK\x01\x02",
+            b"%%EOF", b"endobj", b"fLaC", b"koly", b"EFI PART",
+            b"HFS0", b"idx1", b"\x1f\x43\xb6\x75", b"PFS0",
+        )
+        if any(m in haystack for m in markers):
+            return True, "푸터 누락 .nsm 내부 포맷 시그니처 감지"
+        # Check MP3 sync frames or printable UTF-8 text past 4KB
+        post4k = head[4096:8192]
+        if len(post4k) >= 256:
+            printable = sum(1 for b in post4k if b in (9, 10, 13) or 32 <= b <= 126 or b >= 0x80)
+            if printable / len(post4k) > 0.90 and self._shannon_entropy(post4k) < 6.8:
+                return True, "푸터 누락 .nsm 텍스트/자막 평문 감지"
+        return False, "푸터 누락 .nsm 사전 프로브: 복구 가능한 포맷 시그니처 미검출(전체 암호화 추정)"
+
+    def preprobe_gdrive_recoverable(
+        self,
+        file_id: str,
+        file_size: int,
+        harr: HarrInfo,
+        *,
+        cancel_event: threading.Event | None = None,
+    ) -> tuple[bool, str]:
+        """Track 1 & Track 3: Fast Range pre-probe to avoid downloading guaranteed-unrecoverable GDrive files."""
+        ext = (harr.orig_ext or "").lower()
+        orig_sz = harr.orig_size if harr.orig_size > 0 else max(0, file_size - 54)
+        enc_len = harr.enc_len
+
+        if ext == ".dwg":
+            return False, "AutoCAD DWG 파일은 선두 헤더/테이블 암호화로 복구 불가"
+
+        # 1) Nintendo Switch large NSP/NSZ (>100MB): reject early if first NCA starts inside encrypted region
+        if ext in (".nsp", ".nsz") and file_size > 100 * 1024 * 1024 and enc_len > 0 and orig_sz > enc_len + 4096:
+            try:
+                head_after = self._range_get(
+                    file_id, enc_len, min(orig_sz - 1, enc_len + 65535), cancel_event=cancel_event
+                )
+                tail_chunk = self._range_get(
+                    file_id, max(enc_len, orig_sz - 65536), orig_sz - 1, cancel_event=cancel_event
+                )
+            except JobCancelledError:
+                raise
+            except Exception:
+                return True, "NSP 사전 프로브 생략"
+            head_markers = (b"PFS0", b"Root-CA00000003", b"<ContentMeta", b"<?xml", b"NCA3", b"NCZSECTN")
+            if enc_len >= 262144:
+                if not any(m in head_after for m in head_markers):
+                    return False, f"대용량 NSP({file_size / (1024**3):.2f}GB) 선두 256KB 구간에 PFS0·첫 NCA 헤더가 암호화되어 복구 불가"
+            else:
+                if not any(m in head_after for m in head_markers) and not any(
+                    m in tail_chunk for m in (b"<ContentMeta", b"Root-CA00000003")
+                ):
+                    return False, f"대용량 NSP({file_size / (1024**3):.2f}GB) 메타데이터/NCA 경계 미검출(첫 NCA 암호화)"
+
+        # 2) HARR v0x17 < 1MB full-cipher check (format-specific zero-false-positive guard)
+        if harr.version == 0x17 and 0 < orig_sz < 1048576 and enc_len > 0 and orig_sz > enc_len + 2048:
+            try:
+                post_enc = self._range_get(
+                    file_id, enc_len, min(orig_sz - 1, enc_len + 4095), cancel_event=cancel_event
+                )
+                tail_4k = self._range_get(
+                    file_id, max(enc_len, orig_sz - 4096), orig_sz - 1, cancel_event=cancel_event
+                )
+            except JobCancelledError:
+                raise
+            except Exception:
+                return True, "v0x17 프로브 생략"
+
+            ent_post = self._shannon_entropy(post_enc)
+            ent_tail = self._shannon_entropy(tail_4k)
+            zip_exts = {
+                ".zip", ".docx", ".xlsx", ".pptx", ".xlsm", ".xlsb", ".docm", ".pptm",
+                ".ppsx", ".apk", ".epub", ".cbz", ".odt", ".ods", ".odp", ".hwpx",
+            }
+            if ext in zip_exts and ent_tail >= 7.90 and (b"PK\x05\x06" not in tail_4k and b"PK\x01\x02" not in tail_4k):
+                return False, f"HARR v0x17 소형 파일(<1MB) 전체 암호화 감지(EOCD 부재, entropy={ent_tail:.2f})"
+            if ext == ".pdf" and ent_post >= 7.90 and ent_tail >= 7.90 and not any(
+                m in tail_4k for m in (b"%%EOF", b"endobj", b"xref", b"startxref")
+            ):
+                return False, f"HARR v0x17 소형 PDF 전체 암호화 감지(entropy={ent_tail:.2f})"
+            if harr.category in ("text", "subtitle") and ent_post >= 7.80:
+                return False, f"HARR v0x17 소형 텍스트/자막 전체 암호화 감지(entropy={ent_post:.2f})"
+            if ext in (".hwp", ".doc", ".xls", ".ppt") and ent_post >= 7.92 and ent_tail >= 7.92:
+                return False, f"HARR v0x17 소형 OLE2/HWP 전체 암호화 감지(entropy={ent_post:.2f})"
+
+        return True, "preprobe ok"
 
     def _prefetch_all_folders(
         self,
@@ -699,11 +909,16 @@ class GoogleDriveClient:
                         status_cb(done_cnt, total_found, msg)
         return [r for r in results_by_idx if r is not None]
 
-    def find_sibling_head(self, parent_id: str, drive_id: str, extensions: tuple[str, ...]) -> bytes | None:
-        """Fetch first 512KB of an intact sibling file in the same Google Drive folder via HTTP Range."""
-        if not parent_id:
-            return None
-        q = f"'{parent_id}' in parents and trashed = false and mimeType != 'application/vnd.google-apps.folder'"
+    def _fetch_sibling_from_folder(
+        self,
+        folder_id: str,
+        drive_id: str,
+        extensions: tuple[str, ...],
+        *,
+        include_tail: bool = False,
+        cancel_event: threading.Event | None = None,
+    ) -> bytes | None:
+        q = f"'{folder_id}' in parents and trashed = false and mimeType != 'application/vnd.google-apps.folder'"
         params = {
             "q": q,
             "pageSize": "50",
@@ -714,20 +929,90 @@ class GoogleDriveClient:
         if drive_id:
             params["corpora"] = "drive"
             params["driveId"] = drive_id
-        res = self._request("GET", f"{self.DRIVE_API}/files", params=params, auto_wait_cooldown=True).json()
+        res = self._request(
+            "GET", f"{self.DRIVE_API}/files", params=params, auto_wait_cooldown=True, cancel_event=cancel_event
+        ).json()
         for f in res.get("files", []):
             name_l = f["name"].lower()
             sz = int(f.get("size", 0) or 0)
             if any(name_l.endswith(ext) for ext in extensions) and sz > 4096:
                 end_b = min(sz - 1, 524287)
-                resp = self._request(
+                head = self._range_get(f["id"], 0, end_b, cancel_event=cancel_event)
+                if include_tail and sz > 524288 and b"moov" not in head:
+                    tail_len = min(8 * 1024 * 1024, sz - 524288)
+                    tail_start = max(524288, sz - tail_len)
+                    try:
+                        tail = self._range_get(f["id"], tail_start, sz - 1, cancel_event=cancel_event)
+                        if tail:
+                            return head + tail
+                    except JobCancelledError:
+                        raise
+                    except Exception:
+                        pass
+                return head
+        return None
+
+    def find_sibling_head(
+        self,
+        parent_id: str,
+        drive_id: str,
+        extensions: tuple[str, ...],
+        *,
+        include_tail: bool = False,
+        search_cousins: bool = False,
+        cancel_event: threading.Event | None = None,
+    ) -> bytes | None:
+        """Fetch intact sibling head (+ optional tail-8MB moov or cousin-folder JPEG search) via HTTP Range."""
+        if not parent_id:
+            return None
+        direct = self._fetch_sibling_from_folder(
+            parent_id, drive_id, extensions, include_tail=include_tail, cancel_event=cancel_event
+        )
+        if direct is not None or not search_cousins:
+            return direct
+
+        # Track 9: Search parent folder and up to 20 cousin folders for an intact JPEG reference
+        try:
+            cached = self.db.get_cached_folder(parent_id)
+            grandparent_id = (cached or {}).get("parent_id") or ""
+            if not grandparent_id:
+                meta = self._request(
                     "GET",
-                    f"{self.DRIVE_API}/files/{f['id']}",
-                    params={"alt": "media", "supportsAllDrives": "true"},
-                    headers={"Range": f"bytes=0-{end_b}"},
+                    f"{self.DRIVE_API}/files/{parent_id}",
+                    params={"supportsAllDrives": "true", "fields": "id,parents"},
                     auto_wait_cooldown=True,
+                    cancel_event=cancel_event,
+                ).json()
+                parents = meta.get("parents") or []
+                grandparent_id = parents[0] if parents else ""
+            if not grandparent_id:
+                return None
+
+            cand_folders = [grandparent_id]
+            try:
+                for cf in self.list_folders(drive_id=drive_id, parent_id=grandparent_id):
+                    cid = cf.get("id", "")
+                    if cid and cid != parent_id and cid not in cand_folders:
+                        cand_folders.append(cid)
+                        if len(cand_folders) >= 21:
+                            break
+            except JobCancelledError:
+                raise
+            except Exception:
+                pass
+
+            for fid in cand_folders[:21]:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise JobCancelledError("사용자에 의해 작업이 취소되었습니다.")
+                found = self._fetch_sibling_from_folder(
+                    fid, drive_id, extensions, include_tail=False, cancel_event=cancel_event
                 )
-                return resp.content
+                if found is not None:
+                    return found
+        except JobCancelledError:
+            raise
+        except Exception:
+            return None
         return None
 
     def get_file_size(self, file_id: str) -> int:
@@ -754,42 +1039,86 @@ class GoogleDriveClient:
         expected_size: int = 0,
         progress_cb: Callable[[int, int], None] | None = None,
         cancel_check: Callable[[], bool] | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> None:
-        """Stream-download file from Google Drive with resume & immediate cancel support."""
-        if cancel_check and cancel_check():
+        """Stream-download file from Google Drive with automatic Range resume, exact size verification & cancel support."""
+        def _is_cancelled() -> bool:
+            return bool((cancel_check and cancel_check()) or (cancel_event is not None and cancel_event.is_set()))
+
+        if _is_cancelled():
             raise JobCancelledError("사용자에 의해 작업이 취소되었습니다.")
         dest_path.parent.mkdir(parents=True, exist_ok=True)
-        existing = dest_path.stat().st_size if dest_path.is_file() else 0
-        if expected_size > 0 and existing == expected_size:
+        downloaded = dest_path.stat().st_size if dest_path.is_file() else 0
+        if expected_size > 0 and downloaded == expected_size:
             return
+        if expected_size > 0 and downloaded > expected_size:
+            downloaded = 0
 
-        headers = {}
-        mode = "wb"
-        if existing > 0 and expected_size > existing:
-            headers["Range"] = f"bytes={existing}-"
-            mode = "ab"
-        else:
-            existing = 0
+        max_resume_attempts = 5
+        last_err: Exception | None = None
+        for attempt in range(max_resume_attempts):
+            if _is_cancelled():
+                raise JobCancelledError("사용자에 의해 작업이 취소되었습니다.")
+            headers = {}
+            want_resume = downloaded > 0 and (expected_size <= 0 or downloaded < expected_size)
+            if want_resume:
+                headers["Range"] = f"bytes={downloaded}-"
 
-        resp = self._request(
-            "GET",
-            f"{self.DRIVE_API}/files/{file_id}",
-            params={"alt": "media", "supportsAllDrives": "true"},
-            headers=headers,
-            stream=True,
-            timeout=180,
-            auto_wait_cooldown=True,
-        )
-        downloaded = existing
-        with open(dest_path, mode) as out:
-            for chunk in resp.iter_content(chunk_size=1024 * 1024):
-                if cancel_check and cancel_check():
-                    raise JobCancelledError("사용자에 의해 작업이 취소되었습니다.")
-                if chunk:
-                    out.write(chunk)
-                    downloaded += len(chunk)
-                    if progress_cb:
-                        progress_cb(downloaded, expected_size)
+            resp = None
+            try:
+                resp = self._request(
+                    "GET",
+                    f"{self.DRIVE_API}/files/{file_id}",
+                    params={"alt": "media", "supportsAllDrives": "true"},
+                    headers=headers,
+                    stream=True,
+                    timeout=180,
+                    auto_wait_cooldown=True,
+                    cancel_event=cancel_event,
+                )
+                if want_resume and resp.status_code == 206:
+                    mode = "ab"
+                else:
+                    mode = "wb"
+                    downloaded = 0
+                with open(dest_path, mode) as out:
+                    for chunk in resp.iter_content(chunk_size=1024 * 1024):
+                        if _is_cancelled():
+                            raise JobCancelledError("사용자에 의해 작업이 취소되었습니다.")
+                        if chunk:
+                            out.write(chunk)
+                            downloaded += len(chunk)
+                            if progress_cb:
+                                progress_cb(downloaded, expected_size)
+            except JobCancelledError:
+                raise
+            except (requests.exceptions.RequestException, OSError) as exc:
+                last_err = exc
+                if attempt + 1 < max_resume_attempts:
+                    self._sleep_cancelable(min(10.0, 2.0 * (attempt + 1)), cancel_event)
+                    continue
+                raise
+            finally:
+                if resp is not None:
+                    try:
+                        resp.close()
+                    except Exception:
+                        pass
+
+            if expected_size <= 0 or downloaded >= expected_size:
+                break
+            # Track 1 Fix: Detect silent stream truncation and resume via Range
+            last_err = RuntimeError(f"Google Drive 다운로드 조기 중단({downloaded:,}/{expected_size:,}B)")
+            if attempt + 1 < max_resume_attempts:
+                self._sleep_cancelable(min(8.0, 2.0 * (attempt + 1)), cancel_event)
+
+        if expected_size > 0:
+            actual_sz = dest_path.stat().st_size if dest_path.is_file() else 0
+            if actual_sz != expected_size:
+                raise RuntimeError(
+                    f"Google Drive 다운로드 크기 불일치({actual_sz:,}/{expected_size:,}B — 자동 이어받기 {max_resume_attempts}회 실패)"
+                    + (f": {last_err}" if last_err else "")
+                )
 
     def find_existing_file_in_parent(self, parent_id: str, target_name: str, drive_id: str = "") -> dict | None:
         """Check if a non-trashed file with identical name already exists in target Drive folder."""
@@ -823,15 +1152,19 @@ class GoogleDriveClient:
         drive_id: str = "",
         progress_cb: Callable[[int, int], None] | None = None,
         cancel_check: Callable[[], bool] | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> dict:
         """Resumable upload of clean recovered file into Google Drive folder with duplicate prevention & MD5 verify."""
-        if cancel_check and cancel_check():
+        def _is_cancelled() -> bool:
+            return bool((cancel_check and cancel_check()) or (cancel_event is not None and cancel_event.is_set()))
+
+        if _is_cancelled():
             raise JobCancelledError("사용자에 의해 작업이 취소되었습니다.")
         file_size = local_path.stat().st_size
         md5_h = hashlib.md5()
         with open(local_path, "rb") as f:
             while True:
-                if cancel_check and cancel_check():
+                if _is_cancelled():
                     raise JobCancelledError("사용자에 의해 작업이 취소되었습니다.")
                 b = f.read(4 * 1024 * 1024)
                 if not b:
@@ -863,6 +1196,7 @@ class GoogleDriveClient:
                 headers={"X-Upload-Content-Length": str(file_size)},
                 json_body={"name": target_name},
                 auto_wait_cooldown=True,
+                cancel_event=cancel_event,
             )
         else:
             meta: dict = {"name": target_name}
@@ -879,6 +1213,7 @@ class GoogleDriveClient:
                 headers={"X-Upload-Content-Length": str(file_size)},
                 json_body=meta,
                 auto_wait_cooldown=True,
+                cancel_event=cancel_event,
             )
         upload_url = init_resp.headers["Location"]
 
@@ -887,15 +1222,31 @@ class GoogleDriveClient:
         final_json = None
         with open(local_path, "rb") as f:
             while uploaded < file_size:
-                if cancel_check and cancel_check():
+                if _is_cancelled():
                     raise JobCancelledError("사용자에 의해 작업이 취소되었습니다.")
+                f.seek(uploaded)
                 chunk = f.read(chunk_size)
                 end_pos = uploaded + len(chunk) - 1
                 hdrs = {
                     "Content-Length": str(len(chunk)),
                     "Content-Range": f"bytes {uploaded}-{end_pos}/{file_size}",
                 }
-                r = self._get_session().put(upload_url, data=chunk, headers=hdrs, timeout=300)
+                r = None
+                for up_try in range(3):
+                    if _is_cancelled():
+                        raise JobCancelledError("사용자에 의해 작업이 취소되었습니다.")
+                    try:
+                        r = self._get_session().put(upload_url, data=chunk, headers=hdrs, timeout=300)
+                        if r.status_code in (500, 502, 503, 504) and up_try < 2:
+                            self._sleep_cancelable(3.0 * (up_try + 1), cancel_event)
+                            continue
+                        break
+                    except requests.exceptions.RequestException:
+                        if up_try < 2:
+                            self._sleep_cancelable(3.0 * (up_try + 1), cancel_event)
+                            continue
+                        raise
+                assert r is not None
                 if r.status_code in (200, 201):
                     final_json = r.json()
                     uploaded += len(chunk)

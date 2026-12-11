@@ -15,22 +15,34 @@ VIDEO_EXTS = {
 AUDIO_EXTS = {
     ".mp3", ".flac", ".m4a", ".aac", ".wav", ".ogg", ".wma", ".opus",
 }
-ARCHIVE_EXTS = {".zip", ".cbz", ".epub", ".7z", ".rar", ".apk"}
-OFFICE_EXTS = {".docx", ".xlsx", ".pptx", ".hwpx"}
+ARCHIVE_EXTS = {
+    ".zip", ".cbz", ".epub", ".epub_comic", ".7z", ".rar",
+    ".apk", ".xapk", ".apks", ".apkm", ".egg", ".sdocx",
+}
+OFFICE_EXTS = {
+    ".docx", ".xlsx", ".pptx", ".hwpx",
+    ".xlsm", ".xlsb", ".docm", ".pptm", ".ppsx",
+    ".odt", ".ods", ".odp",
+}
 HWP_OLE_EXTS = {".hwp", ".doc", ".xls", ".ppt"}
 SUBTITLE_EXTS = {".srt", ".smi", ".ass", ".ssa", ".vtt"}
-TEXT_EXTS = {".txt", ".csv", ".md", ".m3u", ".m3u8", ".nfo", ".ini", ".json", ".xml", ".yaml", ".yml"}
-JPEG_IMAGE_EXTS = {".jpg", ".jpeg"}
+TEXT_EXTS = {
+    ".txt", ".csv", ".md", ".m3u", ".m3u8", ".nfo", ".ini", ".json", ".xml", ".yaml", ".yml",
+    ".rtf", ".moti", ".html", ".htm", ".mht", ".mhtml", ".js", ".css", ".log", ".reg", ".cfg", ".py",
+}
+JPEG_IMAGE_EXTS = {".jpg", ".jpeg", ".jfif"}
+TIFF_IMAGE_EXTS = {".tif", ".tiff"}
 NON_JPEG_IMAGE_EXTS = {".png", ".webp", ".gif", ".bmp"}
-IMAGE_EXTS = JPEG_IMAGE_EXTS | NON_JPEG_IMAGE_EXTS
+IMAGE_EXTS = JPEG_IMAGE_EXTS | TIFF_IMAGE_EXTS | NON_JPEG_IMAGE_EXTS
 HEIC_EXTS = {".heic", ".heif"}
-ISO_EXTS = {".iso"}
+ISO_EXTS = {".iso", ".img", ".udf", ".dmg"}
+NINTENDO_EXTS = {".nsp", ".xci", ".nsz", ".xcz"}
 EXE_EXTS = {".exe"}
 PDF_EXTS = {".pdf"}
 
 KNOWN_RECOVERABLE_EXTS = (
     VIDEO_EXTS | AUDIO_EXTS | ARCHIVE_EXTS | OFFICE_EXTS | HWP_OLE_EXTS
-    | SUBTITLE_EXTS | TEXT_EXTS | IMAGE_EXTS | HEIC_EXTS | ISO_EXTS | EXE_EXTS | PDF_EXTS
+    | SUBTITLE_EXTS | TEXT_EXTS | IMAGE_EXTS | HEIC_EXTS | ISO_EXTS | NINTENDO_EXTS | EXE_EXTS | PDF_EXTS
 )
 
 _SAFE_TAIL_EXT_RE = re.compile(r"^\.[a-z0-9]{1,10}$")
@@ -81,10 +93,12 @@ class HarrInfo:
 
 
 def normalize_ext(raw_ext: str) -> str:
-    """Normalize an extension string into lowercase '.ext' or ''."""
+    """Normalize an extension string into lowercase '.ext' or '' (handles Korean copy suffixes like '.jpg의사본')."""
     cleaned = (raw_ext or "").strip().lower().lstrip(".")
     if not cleaned:
         return ""
+    if cleaned.endswith("의사본") and len(cleaned) > 3:
+        cleaned = cleaned[:-3].strip()
     cleaned = "".join(ch for ch in cleaned if ch.isalnum() or ch in ("_", "-"))
     return f".{cleaned}" if cleaned else ""
 
@@ -112,6 +126,8 @@ def classify_extension(ext: str) -> str:
         return "heic"
     if e in ISO_EXTS:
         return "iso"
+    if e in NINTENDO_EXTS:
+        return "nintendo"
     if e in EXE_EXTS:
         return "exe"
     if e in PDF_EXTS:
@@ -234,7 +250,7 @@ def parse_harr_footer_bytes(tail_bytes: bytes, total_file_size: int, filename: s
         info.recover_reason = (
             f"실행파일({authoritative_ext}) — PyInstaller/SFX 내장 아카이브 존재 시에만 구출 가능"
         )
-    elif cat in ("video", "audio", "archive", "office", "hwp", "subtitle", "text", "image", "heic", "iso", "pdf"):
+    elif cat in ("video", "audio", "archive", "office", "hwp", "subtitle", "text", "image", "heic", "iso", "nintendo", "pdf"):
         info.recoverable = True
         info.recover_reason = f"평문 {orig_size - enc_len:,}B 생존 — {cat} 복구 엔진 지원"
     else:
@@ -247,6 +263,7 @@ def parse_harr_footer_bytes(tail_bytes: bytes, total_file_size: int, filename: s
 _KNOWN_PLAINTEXT_SIGS = (
     b"%PDF", b"PK\x03\x04", b"moov", b"mdat", b"ftyp",
     b"\x1f\x43\xb6\x75", b"00dc", b"01wb", b"fLaC", b"Rar!", b"7z\xbc\xaf",
+    b"HFS0", b"PFS0", b"BEA01", b"NSR02", b"NSR03", b"koly", b"{\\rtf", b"EGGA",
 )
 
 

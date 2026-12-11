@@ -425,11 +425,43 @@ def create_app(
             raise HTTPException(status_code=404, detail="작업을 찾을 수 없습니다.")
         return {"ok": True, "job": jb}
 
+    @app.post("/api/jobs/cancel-all")
+    def cancel_all_jobs(request: Request, _sess: dict = Depends(require_auth)):
+        res = worker_inst.cancel_all_jobs()
+        db_inst.add_audit(
+            "JOBS_CANCEL_ALL",
+            f"count={res.get('count', 0)}",
+            "OK",
+            get_client_ip(request),
+            request.headers.get("user-agent", ""),
+            ",".join(res.get("cancelled_ids") or [])[:250],
+        )
+        return {"ok": True, **res}
+
     @app.post("/api/jobs/{job_id}/cancel")
     def cancel_job(job_id: str, request: Request, _sess: dict = Depends(require_auth)):
-        worker_inst.cancel_job(job_id)
-        db_inst.add_audit("JOB_CANCELLED", job_id, "OK", get_client_ip(request), request.headers.get("user-agent", ""))
-        return {"ok": True}
+        res = worker_inst.cancel_job(job_id)
+        db_inst.add_audit("JOB_CANCELLED", job_id, "OK", get_client_ip(request), request.headers.get("user-agent", ""), res.get("state", ""))
+        return {"ok": True, **res}
+
+    @app.post("/api/jobs/{job_id}/resume")
+    def resume_job(job_id: str, request: Request, _sess: dict = Depends(require_auth)):
+        ip = get_client_ip(request)
+        if not action_limiter.allow(ip):
+            raise HTTPException(status_code=429, detail="요청이 너무 많습니다.")
+        try:
+            res = worker_inst.resume_job(job_id)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        db_inst.add_audit(
+            "JOB_RESUMED",
+            job_id,
+            "OK",
+            ip,
+            request.headers.get("user-agent", ""),
+            f"new_job={res['job_id']}, count={res['queued_items']}, skipped={res['skipped_already_done']}",
+        )
+        return {"ok": True, **res}
 
     @app.get("/api/jobs/{job_id}/export.csv")
     def export_job_csv(job_id: str, _sess: dict = Depends(require_auth)):

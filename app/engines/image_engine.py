@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import re
 import shutil
+import struct
 from pathlib import Path
 from typing import Callable
 
@@ -218,6 +219,107 @@ def _carve_self_contained_jpeg(scan_body: bytes) -> bytes | None:
     return None
 
 
+def _find_tiff_tail_ifd(buf: bytes, base_off: int, orig_size: int) -> list[tuple[str, int]]:
+    """Scan surviving TIFF bytes past enc_len for valid Little-Endian ('II') or Big-Endian ('MM') IFD tables."""
+    found: list[tuple[str, int]] = []
+    n = len(buf)
+    # Search from tail backwards (tail IFDs usually live near EOF!)
+    for endian, magic_code in (("<", "II"), (">", "MM")):
+        # Fast scan for tag 256 (ImageWidth) + valid TIFF type (3=SHORT or 4=LONG) + count=1
+        pat_short = struct.pack(f"{endian}HHI", 256, 3, 1)
+        pat_long = struct.pack(f"{endian}HHI", 256, 4, 1)
+        for pat in (pat_short, pat_long):
+            pos = n
+            while pos > 0 and len(found) < 12:
+                idx = buf.rfind(pat, 0, pos)
+                if idx == -1:
+                    break
+                pos = idx
+                # Tag 256 is typically entry 0..4 in a sorted IFD; check candidate IFD starts
+                for entry_idx in range(0, 6):
+                    ifd_rel = idx - 2 - entry_idx * 12
+                    if ifd_rel < 0 or ifd_rel + 2 > n:
+                        continue
+                    cnt = struct.unpack_from(f"{endian}H", buf, ifd_rel)[0]
+                    if not (5 <= cnt <= 48) or ifd_rel + 2 + cnt * 12 + 4 > n:
+                        continue
+                    tags_seen: list[int] = []
+                    valid = True
+                    for k in range(cnt):
+                        t, ftype, fcnt = struct.unpack_from(f"{endian}HHI", buf, ifd_rel + 2 + k * 12)
+                        if not (1 <= ftype <= 13) or fcnt == 0 or fcnt > 10_000_000:
+                            valid = False
+                            break
+                        if tags_seen and t <= tags_seen[-1]:
+                            valid = False
+                            break
+                        tags_seen.append(t)
+                    if not valid:
+                        continue
+                    tset = set(tags_seen)
+                    if 256 in tset and 257 in tset and (273 in tset or 324 in tset):
+                        abs_ifd = base_off + ifd_rel
+                        if abs_ifd < orig_size:
+                            cand = (magic_code, abs_ifd)
+                            if cand not in found:
+                                found.append(cand)
+    return found
+
+
+def _recover_tiff_tail_ifd(
+    src_nsm_path: str,
+    out_path: str,
+    orig_size: int,
+    enc_len: int,
+    cancel_check: Callable[[], bool] | None = None,
+) -> tuple[str, dict] | None:
+    """Reconstruct 8-byte TIFF header pointing to surviving tail IFD (past enc_len) and verify pixel load."""
+    if orig_size <= enc_len + 64:
+        return None
+    tail_len = min(orig_size - enc_len, 4 * 1024 * 1024)
+    tail_base = orig_size - tail_len
+    with open(src_nsm_path, "rb") as f:
+        f.seek(tail_base)
+        tail_buf = f.read(tail_len)
+
+    cands = _find_tiff_tail_ifd(tail_buf, tail_base, orig_size)
+    if not cands and tail_base > enc_len:
+        with open(src_nsm_path, "rb") as f:
+            f.seek(enc_len)
+            head_buf = f.read(min(tail_base - enc_len, 2 * 1024 * 1024))
+        cands = _find_tiff_tail_ifd(head_buf, enc_len, orig_size)
+
+    if not cands:
+        return None
+
+    for magic_code, ifd_off in cands:
+        if cancel_check and cancel_check():
+            raise JobCancelledError("사용자에 의해 작업이 취소되었습니다.")
+        hdr = (
+            b"II\x2a\x00" + struct.pack("<I", ifd_off)
+            if magic_code == "II"
+            else b"MM\x00\x2a" + struct.pack(">I", ifd_off)
+        )
+        with open(src_nsm_path, "rb") as src, open(out_path, "wb") as dst:
+            dst.write(hdr)
+            dst.write(b"\x00" * max(0, enc_len - 8))
+            src.seek(enc_len)
+            rem = orig_size - enc_len
+            while rem > 0:
+                ch = src.read(min(4 * 1024 * 1024, rem))
+                if not ch:
+                    break
+                dst.write(ch)
+                rem -= len(ch)
+        try:
+            ver = verify_image_file(out_path)
+            if ver.get("ok"):
+                return f"tiff_tail_ifd({magic_code}, ifd=0x{ifd_off:X})", ver
+        except Exception:
+            continue
+    return None
+
+
 def recover_and_verify_image(
     src_nsm_path: str,
     out_path: str,
@@ -228,12 +330,17 @@ def recover_and_verify_image(
     sibling_head_bytes: bytes | None = None,
     cancel_check: Callable[[], bool] | None = None,
 ) -> tuple[str, dict]:
-    """Recover encrypted image via self-contained JPEG carving, sibling header transplant, or Synology @eaDir XL fallback."""
+    """Recover encrypted image via TIFF tail-IFD, self-contained JPEG carving, sibling header transplant, or @eaDir fallback."""
     if cancel_check and cancel_check():
         raise JobCancelledError("사용자에 의해 작업이 취소되었습니다.")
 
     ext = orig_ext.lower()
-    if ext in (".jpg", ".jpeg") and orig_size > enc_len:
+    if ext in (".tif", ".tiff") and orig_size > enc_len:
+        tiff_res = _recover_tiff_tail_ifd(src_nsm_path, out_path, orig_size, enc_len, cancel_check=cancel_check)
+        if tiff_res is not None:
+            return tiff_res
+
+    if ext in (".jpg", ".jpeg", ".jfif") and orig_size > enc_len:
         with open(src_nsm_path, "rb") as f:
             f.seek(enc_len)
             tail_scan = f.read(orig_size - enc_len)

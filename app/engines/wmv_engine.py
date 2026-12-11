@@ -29,7 +29,7 @@ def _check_cancel(cancel_check: Callable[[], bool] | None) -> None:
 
 
 def _detect_asf_packet_stride_and_start(head_buf: bytes, base_off: int = 0) -> tuple[int, int]:
-    """Detect fixed ASF data packet stride and first packet offset from 0x82 0x00 0x00 markers."""
+    """Detect fixed ASF data packet stride and first packet offset from 0x82 0x00 0x00 (or 0x82 0x00 / autocorrelation)."""
     occs: list[int] = []
     pos = 0
     while len(occs) < 512:
@@ -39,18 +39,29 @@ def _detect_asf_packet_stride_and_start(head_buf: bytes, base_off: int = 0) -> t
         occs.append(idx)
         pos = idx + 1
 
+    # Track 7 Fallback: Some WMV encoders set non-zero opaque byte 2 (0x82 0x00 <flags>) -> fall back to 2-byte 0x82 0x00
     if len(occs) < 3:
-        raise UnrecoverableFormatError("ASF/WMV 고정 패킷 동기화 패턴(0x82 0x00 0x00)을 찾지 못했습니다.")
+        occs = []
+        pos = 0
+        while len(occs) < 1024:
+            idx = head_buf.find(b"\x82\x00", pos)
+            if idx == -1:
+                break
+            occs.append(idx)
+            pos = idx + 1
+
+    if len(occs) < 3:
+        raise UnrecoverableFormatError("ASF/WMV 고정 패킷 동기화 패턴(0x82 0x00)을 찾지 못했습니다.")
 
     diff_counts: Counter[int] = Counter()
-    for i in range(min(len(occs), 160)):
-        for j in range(i + 1, min(len(occs), i + 8)):
+    for i in range(min(len(occs), 200)):
+        for j in range(i + 1, min(len(occs), i + 12)):
             d = occs[j] - occs[i]
             if 512 <= d <= 65536:
                 diff_counts[d] += 1
 
-    common_strides = [1444, 1600, 2048, 2888, 3200, 4096, 5120, 6000, 6400, 8000, 8192, 16000, 16384]
-    cand_strides: list[int] = [d for d, _ in diff_counts.most_common(24)]
+    common_strides = [1444, 1600, 2048, 2888, 3200, 4096, 5120, 6000, 6400, 8000, 8192, 12000, 16000, 16384, 32768]
+    cand_strides: list[int] = [d for d, _ in diff_counts.most_common(32)]
     for s in common_strides:
         if s not in cand_strides:
             cand_strides.append(s)
@@ -60,7 +71,7 @@ def _detect_asf_packet_stride_and_start(head_buf: bytes, base_off: int = 0) -> t
     best_start = -1
     n = len(head_buf)
     seen_starts: set[int] = set()
-    for start in occs[:96]:
+    for start in occs[:160]:
         if start in seen_starts:
             continue
         seen_starts.add(start)
@@ -240,7 +251,7 @@ def recover_wmv_file(
     _check_cancel(cancel_check)
     with open(src_path, "rb") as src:
         src.seek(enclen)
-        head_buf = src.read(min(512 * 1024, max(0, osize - enclen)))
+        head_buf = src.read(min(2 * 1024 * 1024, max(0, osize - enclen)))
         pkt_size, pkt_start = _detect_asf_packet_stride_and_start(head_buf, base_off=enclen)
         surviving = _scan_surviving_asf_stream_properties(head_buf[:max(0, pkt_start - enclen)])
 
@@ -282,8 +293,8 @@ def recover_wmv_file(
             else:
                 v_num = 2 if any(s["stream_num"] == 1 for s in surviving) else 1
                 v_cands: list[tuple[str, dict]] = []
-                for fourcc in (b"WMV2", b"WMV3", b"WVC1", b"MP43"):
-                    for vw, vh in ((640, 480), (800, 600), (720, 480), (1024, 768), (1280, 720), (640, 360), (480, 360), (320, 240)):
+                for fourcc in (b"WMV2", b"WMV3", b"WVC1", b"WMV1", b"MP43", b"MP42", b"MP4S"):
+                    for vw, vh in ((640, 480), (800, 600), (720, 480), (1024, 768), (1280, 720), (640, 360), (480, 360), (320, 240), (352, 240)):
                         v_cands.append((f"preset_{fourcc.decode()}_{vw}x{vh}", _make_synthetic_wmv_video_stream_obj(v_num, vw, vh, fourcc)))
                 v_tag, video_stream = v_cands[0]
                 if shutil.which("ffmpeg"):

@@ -1,5 +1,5 @@
 /* ==========================================================================
-   NSM Recovery Hub v2.4.2 — Strict CSP Frontend Controller
+   NSM Recovery Hub v2.5.0 — Strict CSP Frontend Controller
    ========================================================================== */
 (() => {
   'use strict';
@@ -45,7 +45,7 @@
     return `${(n / Math.pow(1024, idx)).toFixed(idx >= 2 ? 2 : 0)} ${units[idx]}`;
   }
 
-  const CLIENT_VERSION = document.querySelector('meta[name="app-version"]')?.getAttribute('content') || '2.4.2';
+  const CLIENT_VERSION = document.querySelector('meta[name="app-version"]')?.getAttribute('content') || '2.5.0';
   const PAGE_SIZE = 100;
   const $ = (id) => document.getElementById(id);
 
@@ -77,6 +77,10 @@
     activeModalStatus: 'all',
     lastActiveJobId: null,
     lastActiveJobStatus: null,
+    currentActiveJobId: null,
+    currentActiveJobSource: null,
+    cancellingJobIds: new Set(),
+    pollIntervalMs: 6000,
   };
 
   function showToast(msg, ms = 3000) {
@@ -269,34 +273,95 @@
 
     $('kpiJobs').textContent = `${q.active_job_id ? '1 실행 중' : '대기'} · 큐 ${q.queued_tasks || 0}건`;
 
-    // Active Job Hero & Completion Notification
+    // Active Job Hero & Stop Buttons & Completion Notification
     const aj = data.active_job;
+    const serverCancelling = new Set(Array.isArray(q.cancelling_jobs) ? q.cancelling_jobs : []);
+    const heroCancelBtn = $('btnHeroCancelJob');
+    const collapsedCancelBtn = $('btnCollapsedCancelJob');
+    const nasCancelBtn = $('btnNasCancelJob');
+    const gdriveCancelBtn = $('btnGdriveCancelJob');
+    const cancelAllBtn = $('btnCancelAllJobs');
+    const hasRunningOrQueued = !!aj || Number(q.queued_tasks || 0) > 0;
+    cancelAllBtn?.classList.toggle('hidden', !hasRunningOrQueued);
+
     if (aj) {
+      state.currentActiveJobId = aj.id;
+      state.currentActiveJobSource = aj.source_type;
       state.lastActiveJobId = aj.id;
       state.lastActiveJobStatus = aj.status;
+      const isCancelling = aj.current_stage === 'cancelling' || serverCancelling.has(aj.id) || state.cancellingJobIds.has(aj.id);
       const total = Math.max(1, Number(aj.total_items || 1));
       const proc = Number(aj.processed_items || 0);
       const pct = Math.min(100, Math.round((proc / total) * 100));
-      $('activeJobBadge').className = `status-badge status-${aj.status}`;
-      $('activeJobBadge').textContent = `${aj.status.toUpperCase()} · ${aj.source_type.toUpperCase()}`;
+      $('activeJobBadge').className = isCancelling ? 'status-badge status-cancelling' : `status-badge status-${aj.status}`;
+      $('activeJobBadge').textContent = isCancelling
+        ? `중지 중... · ${aj.source_type.toUpperCase()}`
+        : `${aj.status.toUpperCase()} · ${aj.source_type.toUpperCase()}`;
       $('activeJobTitle').textContent = `${aj.current_file || aj.target} (${proc}/${total})`;
-      $('activeJobSub').textContent = `대상: ${aj.target} | 단계: ${aj.current_stage || '-'} | 방식: ${aj.mode} (${aj.cleanup_mode})`;
+      $('activeJobSub').textContent = isCancelling
+        ? `⏳ 안전 중지 및 임시파일 정리 중... | 대상: ${aj.target}`
+        : `대상: ${aj.target} | 단계: ${aj.current_stage || '-'} | 방식: ${aj.mode} (${aj.cleanup_mode})`;
       $('activeJobProgressBar').style.width = `${pct}%`;
       $('heroPct').textContent = `${pct}%`;
       $('heroOk').textContent = `${aj.ok_items || 0} / ${aj.promoted_items || 0}`;
       $('heroFailUnrec').textContent = `${aj.fail_items || 0} / ${aj.unrecoverable_items || 0}`;
       $('heroBytes').textContent = formatBytes(aj.recovered_bytes || 0);
-      $('collapsedSummaryText').textContent = `⚡ ${aj.current_file || aj.target} (${pct}%)`;
+      $('collapsedSummaryText').textContent = isCancelling
+        ? `⏳ 중지 중... (${pct}%)`
+        : `⚡ ${aj.current_file || aj.target} (${pct}%)`;
+
+      const stopText = isCancelling ? '⏳ 안전 중지 및 임시파일 정리 중...' : '⏹️ 현재 복원 즉시 중지';
+      const tabStopText = isCancelling ? '⏳ 중지 중...' : '⏹️ 실행 중지';
+      if (heroCancelBtn) {
+        heroCancelBtn.classList.remove('hidden');
+        heroCancelBtn.disabled = isCancelling;
+        heroCancelBtn.textContent = stopText;
+      }
+      if (collapsedCancelBtn) {
+        collapsedCancelBtn.classList.remove('hidden');
+        collapsedCancelBtn.disabled = isCancelling;
+        collapsedCancelBtn.textContent = isCancelling ? '⏳ 중지 중' : '⏹️ 중지';
+      }
+      if (nasCancelBtn) {
+        nasCancelBtn.classList.toggle('hidden', aj.source_type !== 'nas');
+        nasCancelBtn.disabled = isCancelling;
+        nasCancelBtn.textContent = tabStopText;
+      }
+      if (gdriveCancelBtn) {
+        gdriveCancelBtn.classList.toggle('hidden', aj.source_type !== 'gdrive');
+        gdriveCancelBtn.disabled = isCancelling;
+        gdriveCancelBtn.textContent = tabStopText;
+      }
+      if (cancelAllBtn) {
+        cancelAllBtn.disabled = isCancelling && Number(q.queued_tasks || 0) === 0;
+      }
+      adjustPollingSpeed(isCancelling ? 1500 : 3500);
     } else {
       if (state.lastActiveJobId && state.lastActiveJobStatus === 'running') {
-        notifyDesktop('NSM 복구 작업 완료', `작업 ${state.lastActiveJobId} 처리가 완료되었습니다.`);
-        showToast('✅ 진행 중이던 복구 작업이 완료되었습니다!');
+        const finishedJob = (data.recent_jobs || []).find((j) => j.id === state.lastActiveJobId);
+        if (finishedJob && finishedJob.status === 'cancelled') {
+          notifyDesktop('NSM 복구 작업 중지됨', `작업 ${state.lastActiveJobId}이 안전하게 중지되었습니다.`);
+          showToast('⏹️ 진행 중이던 복구 작업이 안전하게 중지되었습니다.');
+        } else {
+          notifyDesktop('NSM 복구 작업 완료', `작업 ${state.lastActiveJobId} 처리가 완료되었습니다.`);
+          showToast('✅ 진행 중이던 복구 작업이 완료되었습니다!');
+        }
       }
+      state.currentActiveJobId = null;
+      state.currentActiveJobSource = null;
       state.lastActiveJobId = null;
       state.lastActiveJobStatus = null;
+      state.cancellingJobIds.clear();
+      heroCancelBtn?.classList.add('hidden');
+      collapsedCancelBtn?.classList.add('hidden');
+      nasCancelBtn?.classList.add('hidden');
+      gdriveCancelBtn?.classList.add('hidden');
+      if (cancelAllBtn) cancelAllBtn.disabled = false;
+      adjustPollingSpeed(hasRunningOrQueued ? 3500 : 6000);
+
       const latest = (data.recent_jobs || [])[0];
       $('activeJobBadge').className = latest ? `status-badge status-${latest.status}` : 'status-badge status-idle';
-      $('activeJobBadge').textContent = latest ? `최근 완료 (${latest.status})` : '대기 중';
+      $('activeJobBadge').textContent = latest ? `최근 작업 (${latest.status})` : '대기 중';
       $('activeJobTitle').textContent = latest ? `최근 작업: ${latest.target}` : '진행 중인 복구 작업이 없습니다';
       $('activeJobSub').textContent = latest
         ? `성공 ${latest.ok_items}건 · 원본복귀 ${latest.promoted_items}건 · 불가 ${latest.unrecoverable_items}건 · ${latest.finished_kst || latest.created_kst}`
@@ -309,14 +374,22 @@
       $('collapsedSummaryText').textContent = latest ? `대기 중 · 최근 ${latest.ok_items}건 복구` : '대기 중';
     }
 
-    renderJobsTable(data.recent_jobs || []);
+    renderJobsTable(data.recent_jobs || [], serverCancelling);
     const logBox = $('workerLogBox');
     if (logBox && Array.isArray(q.logs)) {
       logBox.textContent = q.logs.join('\n');
       if ($('chkLogAutoScroll')?.checked) logBox.scrollTop = logBox.scrollHeight;
     }
 
-    // Load latest completed NAS / GDrive scan on initial empty state
+    // Load active/latest completed NAS / GDrive scans
+    if (!state.nasPendingScanId) {
+      const activeNas = (data.recent_scans || []).find((s) => s.source_type === 'nas' && (s.status === 'running' || s.status === 'queued'));
+      if (activeNas) {
+        state.nasPendingScanId = activeNas.id;
+        $('btnNasCancelScan')?.classList.remove('hidden');
+        checkPendingNasScan();
+      }
+    }
     if (!state.nasScan) {
       const lastNas = (data.recent_scans || []).find((s) => s.source_type === 'nas' && s.status === 'completed');
       if (lastNas) loadScanDetail(lastNas.id, 'nas');
@@ -393,6 +466,7 @@
         showToast(`🔍 NAS 스캔 완료: .nsm ${res.scan.total_nsm}개 발견`);
       } else if (res.scan_id) {
         state.nasPendingScanId = res.scan_id;
+        $('btnNasCancelScan')?.classList.remove('hidden');
         $('nasScanSummaryText').textContent = `⏳ ${target} 백그라운드 스캔 시작 중...`;
         showToast('🔍 NAS 백그라운드 스캔을 시작했습니다.');
         setTimeout(checkPendingNasScan, 700);
@@ -405,22 +479,45 @@
     }
   }
 
+  async function cancelNasScan() {
+    if (!state.nasPendingScanId) return;
+    const btn = $('btnNasCancelScan');
+    if (btn) { btn.disabled = true; btn.textContent = '⏳ 중지 중...'; }
+    try {
+      await apiFetch(`/api/scans/${encodeURIComponent(state.nasPendingScanId)}/cancel`, { method: 'POST' });
+      showToast('⏹️ NAS 스캔 중지 요청을 전송했습니다.');
+      checkPendingNasScan();
+    } catch (e) {
+      showToast(`❌ 스캔 중지 실패: ${e.message}`);
+      if (btn) { btn.disabled = false; btn.textContent = '⏹️ 스캔 중지'; }
+    }
+  }
+
   async function checkPendingNasScan() {
     if (!state.nasPendingScanId) return;
     try {
       const res = await apiFetch(`/api/scans/${encodeURIComponent(state.nasPendingScanId)}`);
       const sc = res.scan;
+      const btn = $('btnNasCancelScan');
       if (sc.status === 'completed') {
         state.nasPendingScanId = null;
+        if (btn) { btn.classList.add('hidden'); btn.disabled = false; btn.textContent = '⏹️ 스캔 중지'; }
         state.nasScan = sc;
         initScanSelection('nas', sc);
         renderScanTable('nas');
         showToast(`✅ NAS 스캔 완료: .nsm ${sc.total_nsm}개 (복구 가능 ${sc.recoverable_cnt}개)`);
+      } else if (sc.status === 'cancelled') {
+        state.nasPendingScanId = null;
+        if (btn) { btn.classList.add('hidden'); btn.disabled = false; btn.textContent = '⏹️ 스캔 중지'; }
+        $('nasScanSummaryText').textContent = `⏹️ NAS 스캔이 사용자 요청으로 중지되었습니다. (${sc.finished_kst || sc.started_kst || ''})`;
+        showToast('⏹️ NAS 스캔이 중지되었습니다.');
       } else if (sc.status === 'failed') {
         state.nasPendingScanId = null;
+        if (btn) { btn.classList.add('hidden'); btn.disabled = false; btn.textContent = '⏹️ 스캔 중지'; }
         $('nasScanSummaryText').textContent = `❌ 스캔 오류: ${sc.error || '알 수 없는 오류'}`;
         showToast(`❌ NAS 스캔 실패: ${sc.error}`);
       } else {
+        btn?.classList.remove('hidden');
         const dirs = sc.summary?.scanned_dirs || 0;
         $('nasScanSummaryText').textContent = `⏳ NAS 스캔 진행 중... 폴더 ${dirs}개 탐색 · .nsm ${sc.total_nsm || 0}개 발견 (복구가능 ${sc.recoverable_cnt || 0}개)`;
         setTimeout(checkPendingNasScan, 2000);
@@ -728,7 +825,66 @@
   }
 
   // --- Jobs & Modals ---
-  function renderJobsTable(jobs) {
+  async function cancelJobById(jobId) {
+    if (!jobId) return;
+    state.cancellingJobIds.add(jobId);
+    const heroBtn = $('btnHeroCancelJob');
+    if (heroBtn && state.currentActiveJobId === jobId) {
+      heroBtn.disabled = true;
+      heroBtn.textContent = '⏳ 안전 중지 및 임시파일 정리 중...';
+    }
+    const collapsedBtn = $('btnCollapsedCancelJob');
+    if (collapsedBtn && state.currentActiveJobId === jobId) {
+      collapsedBtn.disabled = true;
+      collapsedBtn.textContent = '⏳ 중지 중';
+    }
+    adjustPollingSpeed(1500);
+    try {
+      const res = await apiFetch(`/api/jobs/${encodeURIComponent(jobId)}/cancel`, { method: 'POST' });
+      const msg = res.state === 'cancelling'
+        ? '⏹️ 즉시 중지 요청 완료 — 현재 파일의 하위 프로세스를 종료하고 임시파일을 정리합니다.'
+        : '⏹️ 작업 중지 요청을 전송했습니다.';
+      showToast(msg, 4000);
+      refreshStatus();
+    } catch (e) {
+      state.cancellingJobIds.delete(jobId);
+      showToast(`❌ 작업 중지 실패: ${e.message}`);
+      refreshStatus();
+    }
+  }
+
+  async function cancelAllJobs() {
+    const btn = $('btnCancelAllJobs');
+    if (btn) { btn.disabled = true; btn.textContent = '⏳ 전체 중지 요청 중...'; }
+    if (state.currentActiveJobId) state.cancellingJobIds.add(state.currentActiveJobId);
+    adjustPollingSpeed(1500);
+    try {
+      const res = await apiFetch('/api/jobs/cancel-all', { method: 'POST' });
+      const cnt = (res.cancelled_ids || []).length;
+      showToast(`⏹️ 실행·대기 작업 ${cnt}건 전체 중지 요청을 전송했습니다.`, 4000);
+      refreshStatus();
+    } catch (e) {
+      showToast(`❌ 전체 중지 실패: ${e.message}`);
+    } finally {
+      if (btn) { btn.disabled = false; btn.textContent = '⏹️ 실행·대기 전체 중지'; }
+    }
+  }
+
+  async function resumeJobById(jobId) {
+    if (!jobId) return;
+    try {
+      const res = await apiFetch(`/api/jobs/${encodeURIComponent(jobId)}/resume`, { method: 'POST' });
+      $('modalJobDetail')?.classList.add('hidden');
+      showToast(`▶ 중단 지점부터 미처리 ${res.queued_items}건 이어하기 작업을 등록했습니다.`, 4000);
+      document.querySelectorAll('.tab-btn').forEach((b) => b.classList.toggle('active', b.dataset.tab === 'jobsTab'));
+      document.querySelectorAll('.tab-pane').forEach((p) => p.classList.toggle('active', p.id === 'jobsTab'));
+      refreshStatus();
+    } catch (e) {
+      showToast(`❌ 이어하기 실패: ${e.message}`);
+    }
+  }
+
+  function renderJobsTable(jobs, serverCancelling = new Set()) {
     const tbody = $('jobsTbody');
     if (!tbody) return;
     if (jobs.length === 0) {
@@ -737,16 +893,22 @@
     }
     tbody.innerHTML = jobs.map((j) => {
       const canCancel = j.status === 'running' || j.status === 'queued';
+      const isCancelling = canCancel && (j.current_stage === 'cancelling' || serverCancelling.has(j.id) || state.cancellingJobIds.has(j.id));
+      const remCnt = Number(j.remaining_count || 0);
+      const canResume = (j.status === 'cancelled' || j.status === 'failed') && remCnt > 0;
+      const badgeCls = isCancelling ? 'status-cancelling' : `status-${escapeHtml(j.status)}`;
+      const badgeTxt = isCancelling ? 'cancelling' : escapeHtml(j.status);
       return `<tr>
         <td class="mono-cell">${escapeHtml(j.id)}</td>
         <td class="mono-cell">[${escapeHtml(j.source_type)}] ${escapeHtml(j.target)}</td>
-        <td><span class="status-badge status-${escapeHtml(j.status)}">${escapeHtml(j.status)}</span></td>
+        <td><span class="status-badge ${badgeCls}">${badgeTxt}</span></td>
         <td>${j.ok_items} / ${j.unrecoverable_items} / ${j.fail_items} (총 ${j.total_items})</td>
         <td>${j.promoted_items}건 (${formatBytes(j.recovered_bytes)})</td>
         <td>${escapeHtml(j.started_kst || j.created_kst)}</td>
         <td>
           <button type="button" class="btn-chip" data-job-detail="${escapeHtml(j.id)}">상세</button>
-          ${canCancel ? `<button type="button" class="btn-chip btn-danger-ghost" data-job-cancel="${escapeHtml(j.id)}">중지</button>` : ''}
+          ${canCancel ? `<button type="button" class="btn-chip btn-danger-sm" data-job-cancel="${escapeHtml(j.id)}" ${isCancelling ? 'disabled' : ''}>${isCancelling ? '중지 중...' : '⏹️ 중지'}</button>` : ''}
+          ${canResume ? `<button type="button" class="btn-chip btn-resume" data-job-resume="${escapeHtml(j.id)}">▶ 이어하기 (${remCnt}건)</button>` : ''}
         </td>
       </tr>`;
     }).join('');
@@ -765,7 +927,15 @@
       const res = await apiFetch(`/api/jobs/${encodeURIComponent(jobId)}${qs}`);
       const j = res.job;
       $('modalJobTitle').textContent = `작업 상세: ${j.id}`;
-      $('modalJobSummary').textContent = `대상: ${j.target} | 방식: ${j.mode} (${j.cleanup_mode}) | 성공 ${j.ok_items} · 원본복귀 ${j.promoted_items} · 불가 ${j.unrecoverable_items} · 실패 ${j.fail_items} (표시 ${(j.items || []).length}건)`;
+      const remCnt = Number(j.remaining_count || 0);
+      const remTxt = remCnt > 0 ? ` · 미처리 ${remCnt}건` : '';
+      $('modalJobSummary').textContent = `대상: ${j.target} | 방식: ${j.mode} (${j.cleanup_mode}) | 성공 ${j.ok_items} · 원본복귀 ${j.promoted_items} · 불가 ${j.unrecoverable_items} · 실패 ${j.fail_items}${remTxt} (표시 ${(j.items || []).length}건)`;
+      const resumeBtn = $('btnJobResume');
+      if (resumeBtn) {
+        const showResume = (j.status === 'cancelled' || j.status === 'failed') && remCnt > 0;
+        resumeBtn.classList.toggle('hidden', !showResume);
+        resumeBtn.textContent = `▶ 중단 지점 이어하기 (${remCnt}건)`;
+      }
       $('btnJobRetryFailed')?.classList.toggle('hidden', Number(j.fail_items || 0) <= 0);
       const rows = (j.items || []).map((it) => `<tr>
         <td class="mono-cell">${escapeHtml(it.orig_name)}</td>
@@ -846,6 +1016,13 @@
   }
 
   // --- Polling Lifecycle (Rule 5 Mobile Visibility) ---
+  function adjustPollingSpeed(ms) {
+    const target = Number(ms || 6000);
+    if (state.pollIntervalMs === target && state.pollTimer) return;
+    state.pollIntervalMs = target;
+    if (state.token && !document.hidden) startPolling();
+  }
+
   function startPolling() {
     stopPolling();
     if (!state.token || document.hidden) return;
@@ -855,7 +1032,7 @@
         state.lastKstDate = today;
       }
       if (!document.hidden && state.token) refreshStatus();
-    }, 6000);
+    }, state.pollIntervalMs || 6000);
   }
 
   function stopPolling() {
@@ -943,6 +1120,12 @@
     $('btnJobModalOk')?.addEventListener('click', () => $('modalJobDetail')?.classList.add('hidden'));
     $('btnJobExportCsv')?.addEventListener('click', () => downloadJobCsv(state.activeModalJobId));
     $('btnJobRetryFailed')?.addEventListener('click', () => retryJobFailed(state.activeModalJobId));
+    $('btnJobResume')?.addEventListener('click', () => resumeJobById(state.activeModalJobId));
+    $('btnHeroCancelJob')?.addEventListener('click', () => cancelJobById(state.currentActiveJobId));
+    $('btnCollapsedCancelJob')?.addEventListener('click', () => cancelJobById(state.currentActiveJobId));
+    $('btnNasCancelJob')?.addEventListener('click', () => cancelJobById(state.currentActiveJobId));
+    $('btnGdriveCancelJob')?.addEventListener('click', () => cancelJobById(state.currentActiveJobId));
+    $('btnCancelAllJobs')?.addEventListener('click', cancelAllJobs);
     $('modalJobStatusPills')?.addEventListener('click', (e) => {
       const p = e.target.closest('[data-job-status]');
       if (!p || !state.activeModalJobId) return;
@@ -977,6 +1160,7 @@
       if (btn) browseNas(btn.dataset.nasDir);
     });
     $('btnNasScan')?.addEventListener('click', scanNas);
+    $('btnNasCancelScan')?.addEventListener('click', cancelNasScan);
     $('nasCategoryPills')?.addEventListener('click', (e) => {
       const p = e.target.closest('[data-cat]');
       if (!p) return;
@@ -1097,11 +1281,9 @@
       const det = e.target.closest('[data-job-detail]');
       if (det) return openJobDetail(det.dataset.jobDetail);
       const can = e.target.closest('[data-job-cancel]');
-      if (can) {
-        await apiFetch(`/api/jobs/${encodeURIComponent(can.dataset.jobCancel)}/cancel`, { method: 'POST' });
-        showToast('⏹️ 작업 중지 요청을 전송했습니다.');
-        refreshStatus();
-      }
+      if (can) return cancelJobById(can.dataset.jobCancel);
+      const resBtn = e.target.closest('[data-job-resume]');
+      if (resBtn) return resumeJobById(resBtn.dataset.jobResume);
     });
 
     // Settings & OAuth Forms

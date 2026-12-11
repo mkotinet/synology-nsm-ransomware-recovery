@@ -513,6 +513,180 @@ def verify_audio_file(fpath: str, cancel_check: Callable[[], bool] | None = None
     return {"ok": ok, "duration": round(dur, 2), "streams": streams, "detail": detail}
 
 
+def _recover_m4a_faststart(
+    src_path: str,
+    out_path: str,
+    orig_size: int,
+    enc_len: int,
+    cancel_check: Callable[[], bool] | None = None,
+) -> str:
+    """Track 8: Rebuild Faststart .m4a when ftyp/mvhd (<4KB) was encrypted but stsd(esds/alac)+stsz+stco survived >=4KB."""
+    from app.engines.video_engine import (
+        _box, _copy_range, _iter_mp4_boxes, _make_dinf, _make_hdlr,
+        _make_mdhd, _make_mvhd, _make_stco, _make_stsc, _make_stsz, _make_stts, _make_tkhd, _fullbox,
+    )
+
+    _check_cancel(cancel_check)
+    with open(src_path, "rb") as f:
+        f.seek(enc_len)
+        head = f.read(min(8 * 1024 * 1024, max(0, orig_size - enc_len)))
+
+    # Locate surviving mdat box
+    mdat_rel = -1
+    mdat_hdr_sz = 8
+    search_p = 0
+    while search_p < len(head):
+        idx = head.find(b"mdat", search_p)
+        if idx < 4:
+            if idx == -1:
+                break
+            search_p = idx + 4
+            continue
+        bsz = struct.unpack_from(">I", head, idx - 4)[0]
+        abs_m = enc_len + idx - 4
+        if bsz == 1 and idx + 12 <= len(head):
+            bsz64 = struct.unpack_from(">Q", head, idx + 4)[0]
+            if bsz64 >= 16 and abs_m + bsz64 <= orig_size + 64:
+                mdat_rel = idx - 4
+                mdat_hdr_sz = 16
+                break
+        elif bsz == 0 or (bsz >= 16 and abs_m + bsz <= orig_size + 64):
+            mdat_rel = idx - 4
+            mdat_hdr_sz = 8
+            break
+        search_p = idx + 4
+
+    if mdat_rel == -1:
+        raise ValueError("M4A faststart mdat box not found past enc_len")
+
+    meta_buf = head[:mdat_rel]
+    orig_mdat_abs = enc_len + mdat_rel
+    mdat_data_start = orig_mdat_abs + mdat_hdr_sz
+    mdat_data_len = max(0, orig_size - mdat_data_start)
+    if mdat_data_len < 64:
+        raise ValueError("M4A mdat payload empty")
+
+    # Extract surviving stsd, stts, stsc, stsz, stco/co64 boxes from meta_buf
+    def _find_box(btype: bytes) -> bytes | None:
+        sp = 0
+        while sp < len(meta_buf):
+            i = meta_buf.find(btype, sp)
+            if i == -1:
+                return None
+            if i >= 4:
+                bsz = struct.unpack_from(">I", meta_buf, i - 4)[0]
+                if 8 <= bsz <= len(meta_buf) - (i - 4):
+                    return meta_buf[i - 4 : i - 4 + bsz]
+            sp = i + 4
+        return None
+
+    stsd_box = _find_box(b"stsd")
+    stsz_box = _find_box(b"stsz")
+    stco_box = _find_box(b"stco")
+    co64_box = _find_box(b"co64")
+    stsc_box = _find_box(b"stsc")
+    stts_box = _find_box(b"stts")
+
+    if not stsz_box or (not stco_box and not co64_box):
+        raise ValueError("M4A stsz/stco tables lost inside encrypted prefix")
+
+    # Parse stsz sample count & sizes
+    fixed_sz, sample_cnt = struct.unpack_from(">II", stsz_box, 12)
+    if sample_cnt == 0:
+        raise ValueError("M4A stsz has 0 samples")
+    if fixed_sz > 0:
+        sizes = [fixed_sz] * sample_cnt
+    else:
+        if 20 + sample_cnt * 4 > len(stsz_box):
+            raise ValueError("M4A stsz truncated")
+        sizes = list(struct.unpack_from(f">{sample_cnt}I", stsz_box, 20))
+
+    # Parse stco / co64 chunk offsets
+    if co64_box and len(co64_box) >= 16:
+        ccnt = struct.unpack_from(">I", co64_box, 12)[0]
+        offs = list(struct.unpack_from(f">{ccnt}Q", co64_box, 16))
+    elif stco_box and len(stco_box) >= 16:
+        ccnt = struct.unpack_from(">I", stco_box, 12)[0]
+        offs = list(struct.unpack_from(f">{ccnt}I", stco_box, 16))
+    else:
+        raise ValueError("M4A empty stco/co64")
+
+    # Determine sample rate & synthesize stsd if stsd was inside <4KB (standard 44.1kHz stereo AAC-LC mp4a/esds)
+    sr = 44100
+    if stsd_box is None:
+        # Build standard AAC-LC 44.1kHz stereo esds (ASC = 0x12 0x10)
+        asc = b"\x12\x10"
+        dec_spec = bytes([0x05, len(asc)]) + asc
+        dec_cfg = bytes([0x04, 13 + len(dec_spec), 0x40, 0x15, 0x00, 0x18, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00]) + dec_spec
+        sl_cfg = b"\x06\x01\x02"
+        es_body = b"\x00\x01\x00" + dec_cfg + sl_cfg
+        es_desc = bytes([0x03, len(es_body)]) + es_body
+        esds_box = _fullbox(b"esds", 0, 0, es_desc)
+        mp4a_pay = (
+            b"\x00" * 6 + struct.pack(">H", 1) + b"\x00" * 8
+            + struct.pack(">HHII", 2, 16, 0, sr << 16)
+            + esds_box
+        )
+        stsd_box = _fullbox(b"stsd", 0, 0, struct.pack(">I", 1) + _box(b"mp4a", mp4a_pay))
+    else:
+        # Read sample rate from mp4a/alac AudioSampleEntry if available
+        if len(stsd_box) >= 48:
+            sr_cand = struct.unpack_from(">I", stsd_box, 40)[0] >> 16
+            if 8000 <= sr_cand <= 192000:
+                sr = sr_cand
+
+    if stts_box is None:
+        stts_box = _make_stts([(sample_cnt, 1024)])
+    if stsc_box is None:
+        spc = max(1, (sample_cnt + len(offs) - 1) // max(1, len(offs)))
+        stsc_box = _make_stsc([(1, spc, 1)])
+
+    dur_ticks = sample_cnt * 1024
+    smhd = _fullbox(b"smhd", 0, 0, b"\x00\x00\x00\x00")
+    ftyp = _box(b"ftyp", b"M4A \x00\x00\x00\x00M4A mp42isom")
+
+    # Compute exact new chunk offsets relative to new mdat_data_start (2-pass because moov sits after mdat!)
+    new_mdat_hdr = (
+        struct.pack(">I4sQ", 1, b"mdat", 16 + mdat_data_len)
+        if (16 + mdat_data_len) > 0xFFFFFFFF
+        else struct.pack(">I4s", 8 + mdat_data_len, b"mdat")
+    )
+    new_mdat_data_start = len(ftyp) + len(new_mdat_hdr)
+    delta = new_mdat_data_start - mdat_data_start
+    shifted_offs = [max(new_mdat_data_start, o + delta) for o in offs]
+    new_stco = _make_stco(shifted_offs)
+
+    stbl = _box(b"stbl", stsd_box + stts_box + stsc_box + _make_stsz(sizes) + new_stco)
+    minf = _box(b"minf", smhd + _make_dinf() + stbl)
+    mdia = _box(b"mdia", _make_mdhd(sr, dur_ticks) + _make_hdlr(b"soun", b"SoundHandler\x00") + minf)
+    trak = _box(b"trak", _make_tkhd(1, dur_ticks, 0, 0) + mdia)
+    moov = _box(b"moov", _make_mvhd(sr, dur_ticks, next_track_id=2) + trak)
+
+    raw_m4a = out_path + ".fs_raw.m4a"
+    try:
+        with open(src_path, "rb") as src, open(raw_m4a, "wb") as dst:
+            dst.write(ftyp + new_mdat_hdr)
+            src.seek(mdat_data_start)
+            _copy_range(src, dst, mdat_data_len, cancel_check=cancel_check)
+            dst.write(moov)
+
+        r = _run_ffmpeg(
+            ["ffmpeg", "-y", "-v", "error", "-i", raw_m4a, "-c:a", "copy", "-movflags", "+faststart", "-f", "ipod", out_path],
+            timeout=240,
+            cancel_check=cancel_check,
+        )
+        if r.returncode == 0 and os.path.isfile(out_path) and os.path.getsize(out_path) > 512:
+            return f"m4a_faststart_stbl_rebuild(samples={sample_cnt}, sr={sr})"
+        shutil.move(raw_m4a, out_path)
+        return f"m4a_faststart_raw(samples={sample_cnt}, sr={sr})"
+    finally:
+        if os.path.exists(raw_m4a):
+            try:
+                os.remove(raw_m4a)
+            except OSError:
+                pass
+
+
 def recover_and_verify_audio(
     src_nsm_path: str,
     out_path: str,
@@ -533,13 +707,19 @@ def recover_and_verify_audio(
     elif ext == ".flac":
         method = _recover_flac(src_nsm_path, out_path, orig_size, enc_len, cancel_check=cancel_check)
     elif ext == ".m4a":
+        method = ""
         try:
             from app.engines.video_engine import _recover_tail_moov
             method = _recover_tail_moov(src_nsm_path, out_path, orig_size, enc_len, cancel_check=cancel_check)
         except JobCancelledError:
             raise
         except Exception:
-            method = _recover_audio_ffmpeg_salvage(src_nsm_path, out_path, orig_size, enc_len, ext, cancel_check=cancel_check)
+            try:
+                method = _recover_m4a_faststart(src_nsm_path, out_path, orig_size, enc_len, cancel_check=cancel_check)
+            except JobCancelledError:
+                raise
+            except Exception:
+                method = _recover_audio_ffmpeg_salvage(src_nsm_path, out_path, orig_size, enc_len, ext, cancel_check=cancel_check)
     else:
         method = _recover_audio_ffmpeg_salvage(src_nsm_path, out_path, orig_size, enc_len, ext, cancel_check=cancel_check)
 

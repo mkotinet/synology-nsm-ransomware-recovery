@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
-  <meta name="app-version" content="2.4.2">
+  <meta name="app-version" content="2.5.0">
   <meta name="theme-color" content="#0b0f17">
   <meta name="mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-capable" content="yes">
@@ -12,7 +12,7 @@
   <link rel="manifest" href="/manifest.json">
   <link rel="icon" type="image/png" sizes="192x192" href="/static/icons/icon-192.png">
   <link rel="apple-touch-icon" sizes="180x180" href="/static/icons/apple-touch-icon.png">
-  <link rel="stylesheet" href="/static/style.css?v=2.4.2">
+  <link rel="stylesheet" href="/static/style.css?v=2.5.0">
 </head>
 <body>
   <!-- 0) 비인가자 정보 노출 원천 차단 인증 게이트웨이 -->
@@ -70,13 +70,14 @@
           <div class="brand-group">
             <img src="/static/icons/icon-192.png" alt="" class="brand-logo" width="36" height="36">
             <div>
-              <h1 class="brand-title">NSM Recovery Hub <span class="ver-pill" id="verBadge">v2.4.2</span></h1>
+              <h1 class="brand-title">NSM Recovery Hub <span class="ver-pill" id="verBadge">v2.5.0</span></h1>
               <p class="brand-sub" id="kstClock">KST 동기화 중...</p>
             </div>
           </div>
 
           <div class="collapsed-summary hidden" id="collapsedSummary">
             <span class="summary-chip" id="collapsedSummaryText">대기 중</span>
+            <button type="button" class="btn-chip btn-danger-sm hidden" id="btnCollapsedCancelJob" title="현재 복원 즉시 중지">⏹️ 중지</button>
             <button type="button" class="btn-chip" id="btnQuickExpand" title="메뉴 펼치기 (Alt+H)">☰ 메뉴 펼치기</button>
           </div>
 
@@ -122,7 +123,10 @@
       <section class="hero-card" id="activeJobHero">
         <div class="hero-head">
           <div class="hero-title">🧬 제미나이 카본 통합 복구 워커</div>
-          <span class="status-badge status-idle" id="activeJobBadge">대기 중</span>
+          <div class="hero-head-right">
+            <span class="status-badge status-idle" id="activeJobBadge">대기 중</span>
+            <button type="button" class="btn-danger hidden" id="btnHeroCancelJob">⏹️ 현재 복원 즉시 중지</button>
+          </div>
         </div>
         <div class="hero-file" id="activeJobTitle">진행 중인 복구 작업이 없습니다</div>
         <div class="hero-sub" id="activeJobSub">NAS 폴더 또는 Google Drive(plex001)를 스캔하여 복구·검증·원본 이동을 시작하세요.</div>
@@ -162,6 +166,7 @@
                 <option value="50000">최대 50,000건</option>
               </select>
               <button type="button" class="btn-primary" id="btnNasScan">🔍 .nsm 스캔</button>
+              <button type="button" class="btn-chip btn-danger-ghost hidden" id="btnNasCancelScan">⏹️ 스캔 중지</button>
             </div>
             <div class="dir-chips" id="nasDirChips"></div>
           </div>
@@ -190,6 +195,7 @@
             <div class="action-bar">
               <button type="button" class="btn-success" id="btnNasRecoverAll">⚡ 복구 가능 전체 자동 실행</button>
               <button type="button" class="btn-secondary" id="btnNasRecoverSelected">☑ 선택 항목만 실행</button>
+              <button type="button" class="btn-danger hidden" id="btnNasCancelJob">⏹️ 실행 중지</button>
             </div>
           </div>
         </div>
@@ -211,6 +217,8 @@
               <button type="button" class="pill-btn" data-cat="text">📃 텍스트</button>
               <button type="button" class="pill-btn" data-cat="image">🖼️ 사진</button>
               <button type="button" class="pill-btn" data-cat="pdf">📄 PDF</button>
+              <button type="button" class="pill-btn" data-cat="iso">💿 ISO·DMG</button>
+              <button type="button" class="pill-btn" data-cat="nintendo">🎮 닌텐도</button>
             </div>
           </div>
           <div class="table-toolbar">
@@ -311,6 +319,7 @@
             <div class="action-bar">
               <button type="button" class="btn-success" id="btnGdriveRecoverAll">⚡ 복구 가능 전체 원격 복원</button>
               <button type="button" class="btn-secondary" id="btnGdriveRecoverSelected">☑ 선택 항목만 실행</button>
+              <button type="button" class="btn-danger hidden" id="btnGdriveCancelJob">⏹️ 실행 중지</button>
             </div>
             <p class="muted-text" style="margin-top:8px;">※ 고속 목록 스캔(기본)은 1만 건 이상도 수십 초 만에 조회하며, 실제 복구 시점에 정확한 HTTP Range(128B) HARR 푸터를 자동 판독합니다. 정밀 모드 선택 시 개인 OAuth 기준 8스레드 병렬(8 TPS)로 즉시 분석합니다.</p>
           </div>
@@ -333,6 +342,8 @@
               <button type="button" class="pill-btn" data-gd-cat="text">📃 텍스트</button>
               <button type="button" class="pill-btn" data-gd-cat="image">🖼️ 사진</button>
               <button type="button" class="pill-btn" data-gd-cat="pdf">📄 PDF</button>
+              <button type="button" class="pill-btn" data-gd-cat="iso">💿 ISO·DMG</button>
+              <button type="button" class="pill-btn" data-gd-cat="nintendo">🎮 닌텐도</button>
             </div>
           </div>
           <div class="table-toolbar">
@@ -374,7 +385,10 @@
         <div class="card">
           <div class="card-head">
             <h2>⚡ 최근 복구 작업 이력</h2>
-            <button type="button" class="btn-chip" id="btnRefreshJobs">↻ 목록 갱신</button>
+            <div class="card-head-actions">
+              <button type="button" class="btn-chip btn-danger-sm hidden" id="btnCancelAllJobs">⏹️ 실행·대기 전체 중지</button>
+              <button type="button" class="btn-chip" id="btnRefreshJobs">↻ 목록 갱신</button>
+            </div>
           </div>
           <div class="table-wrap">
             <table class="data-table">
@@ -463,13 +477,14 @@
         </div>
 
         <div class="card">
-          <div class="card-head"><h2>🧬 제미나이 카본(Gemini Carbon) 5대 포맷 복구 엔진 매트릭스</h2></div>
+          <div class="card-head"><h2>🧬 제미나이 카본(Gemini Carbon) 통합 포맷 복구 엔진 매트릭스</h2></div>
           <div class="carbon-grid">
-            <div class="carbon-item"><strong>🎬 동영상 (MP4/MOV/MKV/AVI/TS)</strong><span>Tail-moov IDR 치환, Faststart SEI/형제 avcC 이식, AUD 슬라이싱, EBML 10트랙 리먹싱 + FFmpeg 3지점 실디코딩</span></div>
-            <div class="carbon-item"><strong>🎵 오디오 (MP3/M4A/FLAC/WAV)</strong><span>3연속 MPEG 프레임 리싱크 + ID3v1 보존, RIFF 헤더 재조립 + FFmpeg 전체 디코딩 검증</span></div>
-            <div class="carbon-item"><strong>📦 압축 · 오피스 (ZIP/CBZ/EPUB/DOCX/XLSX/PPTX)</strong><span>EOF Central Directory 카빙 + 파괴된 [Content_Types].xml/mimetype 합성 + ZipFile CRC 전수 검증</span></div>
-            <div class="carbon-item"><strong>🖼️ 사진 (JPG/PNG) &amp; @eaDir</strong><span>형제 JPEG DQT/DHT 테이블 이식 · RST 마커 정렬 또는 Synology @eaDir 1280px 썸네일 구출 + Pillow 픽셀 로드 검증</span></div>
-            <div class="carbon-item"><strong>📄 대용량 PDF (&gt;256KB)</strong><span>생존 간접 객체(obj) 추출 · Catalog/Pages 합성 · xref 테이블 재구축 + pypdf 페이지 검증</span></div>
+            <div class="carbon-item"><strong>🎬 동영상 (MP4/MOV/MKV/AVI/WMV/TS)</strong><span>Tail-moov/Headerless mdat NAL 카빙, 형제 tail-8MB moov/CodecPrivate 이식, 7.1ch AAC, 보조트랙 자동 제외 + FFmpeg 실디코딩</span></div>
+            <div class="carbon-item"><strong>🎵 오디오 (MP3/M4A/FLAC/WAV)</strong><span>Faststart M4A stsd/stsz/stco 재조립 + ADTS AAC, 3연속 MPEG 프레임 리싱크, RIFF 헤더 복구 + FFmpeg 검증</span></div>
+            <div class="carbon-item"><strong>📦 압축 · 오피스 · 전자책 (ZIP/EGG/DOCX/XLSX/EPUB/RTF)</strong><span>무제한 Forward + Data Descriptor 카빙, ALZip EGG→ZIP, XLSM/XLSB/ODF/OLE2 폴백, 단일래퍼 EPUB 언랩, RTF·TIFF 복구</span></div>
+            <div class="carbon-item"><strong>💿 디스크 · 닌텐도 · 안드로이드 (ISO/IMG/DMG/XCI/NSP/APK/XAPK)</strong><span>HARR 푸터 제거·UDF VRS 합성·DMG koly 복구, XCI→NSP SHA-256 무손실 변환, APK Binary AXML 역합성+v1/v2 서명, XAPK 번들</span></div>
+            <div class="carbon-item"><strong>🖼️ 사진 (JPG/TIFF/PNG) &amp; @eaDir</strong><span>GDrive 사촌폴더·배치 캐시 JPEG 헤더 이식, TIFF Tail-IFD 재조립, Synology @eaDir 1280px 썸네일 구출 + Pillow 검증</span></div>
+            <div class="carbon-item"><strong>📄 대용량 PDF (&gt;256KB) &amp; 푸터 누락 .nsm</strong><span>스트림 인지 객체 스캐너·ObjStm 유연 해제·NullObject 방어·이미지 XObject 카빙 + 푸터 없는 .nsm 매직 자동 추론</span></div>
           </div>
         </div>
 
@@ -516,6 +531,7 @@
         </div>
       </div>
       <div class="modal-actions">
+        <button type="button" class="btn-success hidden" id="btnJobResume">▶ 중단 지점 이어하기</button>
         <button type="button" class="btn-secondary hidden" id="btnJobRetryFailed">↻ 실패 항목만 재시도</button>
         <button type="button" class="btn-secondary" id="btnJobExportCsv">📥 CSV 리포트 저장</button>
         <button type="button" class="btn-primary" id="btnJobModalOk">닫기</button>
@@ -527,7 +543,7 @@
   <div class="modal-backdrop hidden" id="modalWhatsNew">
     <div class="modal-sheet">
       <div class="modal-header">
-        <h3>🚀 새로운 업데이트 <span class="ver-pill" id="whatsNewVerBadge">v2.4.2</span></h3>
+        <h3>🚀 새로운 업데이트 <span class="ver-pill" id="whatsNewVerBadge">v2.5.0</span></h3>
         <button type="button" class="btn-close-modal" id="btnCloseWhatsNew">✕</button>
       </div>
       <div class="modal-body" id="whatsNewBody"></div>
@@ -562,6 +578,6 @@
   </div>
 
   <div class="toast-container" id="toastContainer"></div>
-  <script src="/static/app.js?v=2.4.2"></script>
+  <script src="/static/app.js?v=2.5.0"></script>
 </body>
 </html>

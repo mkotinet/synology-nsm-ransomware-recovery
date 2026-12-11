@@ -75,8 +75,11 @@ class RecoveryWorker:
         self._scan_q: queue.Queue[dict] = queue.Queue()
         self._stop = threading.Event()
         self._log_lock = threading.Lock()
+        self._cancel_lock = threading.Lock()
         self._cancel_jobs: set[str] = set()
         self._cancel_scans: set[str] = set()
+        self._job_cancel_events: dict[str, threading.Event] = {}
+        self._scan_cancel_events: dict[str, threading.Event] = {}
         self._active_job_id: str | None = None
         self._active_scan_id: str | None = None
         self._last_watch_ts = 0.0
@@ -209,6 +212,11 @@ class RecoveryWorker:
         disp_target = to_display_nas_path(target)
         if not existing_scan_id:
             self.db.create_scan(scan_id, "nas", disp_target)
+        if scan_id in self._cancel_scans:
+            self.db.finish_scan(scan_id, "cancelled", error="사용자에 의해 스캔이 취소되었습니다.")
+            self._cancel_scans.discard(scan_id)
+            return self.db.get_scan(scan_id) or {}
+        self._active_scan_id = scan_id
         self.log(f"[NAS Scan] 시작: {disp_target}")
 
         items = []
@@ -227,6 +235,8 @@ class RecoveryWorker:
 
         try:
             while stack and len(items) < max_items:
+                if scan_id in self._cancel_scans:
+                    raise JobCancelledError("사용자에 의해 NAS 스캔이 중지되었습니다.")
                 cur = stack.pop()
                 scanned_dirs += 1
                 try:
@@ -241,6 +251,8 @@ class RecoveryWorker:
 
                 sub_dirs: list[Path] = []
                 for ent in entries:
+                    if scan_id in self._cancel_scans:
+                        raise JobCancelledError("사용자에 의해 NAS 스캔이 중지되었습니다.")
                     if ent.is_dir(follow_symlinks=False):
                         if should_skip_nas_dir(ent.name, ent.path):
                             continue
@@ -323,10 +335,38 @@ class RecoveryWorker:
                 f"[NAS Scan] 완료: {disp_target} -> {scanned_dirs}개 폴더, 총 {len(items)}개 (.nsm), 복구가능 {rec_cnt}개, 불가 {unrec_cnt}개 ({total_bytes / (1024**3):.2f} GB)"
             )
             return self.db.get_scan(scan_id) or {}
+        except JobCancelledError:
+            partial_summary = {
+                "categories": dict(cat_counts),
+                "top_exts": dict(ext_counts.most_common(20)),
+                "ransom_notes": ransom_notes,
+                "scanned_dirs": scanned_dirs,
+                "skipped_mounts": skipped_mounts[:20],
+                "cancelled": True,
+            }
+            self.db.finish_scan(
+                scan_id,
+                "cancelled",
+                len(items),
+                total_bytes,
+                rec_cnt,
+                unrec_cnt,
+                summary=partial_summary,
+                items=items,
+                error="사용자에 의해 NAS 스캔이 중지되었습니다.",
+            )
+            self.log(f"[NAS Scan] 취소됨: {disp_target} (중단 시점 {len(items)}개 발견)")
+            return self.db.get_scan(scan_id) or {}
         except Exception as e:
             self.db.finish_scan(scan_id, "failed", error=str(e))
             self.log(f"[NAS Scan Error] {disp_target}: {e}")
             raise
+        finally:
+            if self._active_scan_id == scan_id:
+                self._active_scan_id = None
+            with self._cancel_lock:
+                self._cancel_scans.discard(scan_id)
+                self._scan_cancel_events.pop(scan_id, None)
 
     def enqueue_nas_scan(self, target_path: str, decode_harr: bool = True, max_items: int = 3000) -> str:
         target = resolve_nas_path(target_path)
@@ -365,6 +405,26 @@ class RecoveryWorker:
         })
         return scan_id
 
+    def _get_job_cancel_event(self, job_id: str) -> threading.Event:
+        with self._cancel_lock:
+            ev = self._job_cancel_events.get(job_id)
+            if ev is None:
+                ev = threading.Event()
+                if job_id in self._cancel_jobs:
+                    ev.set()
+                self._job_cancel_events[job_id] = ev
+            return ev
+
+    def _get_scan_cancel_event(self, scan_id: str) -> threading.Event:
+        with self._cancel_lock:
+            ev = self._scan_cancel_events.get(scan_id)
+            if ev is None:
+                ev = threading.Event()
+                if scan_id in self._cancel_scans:
+                    ev.set()
+                self._scan_cancel_events[scan_id] = ev
+            return ev
+
     def enqueue_recovery_job(
         self,
         source_type: str,
@@ -376,7 +436,17 @@ class RecoveryWorker:
         cleanup_mode: str = "delete",
     ) -> str:
         job_id = f"job_{source_type}_{uuid.uuid4().hex[:10]}"
-        self.db.create_job(job_id, source_type, target, drive_id, mode, cleanup_mode, total_items=len(items))
+        self.db.create_job(
+            job_id,
+            source_type,
+            target,
+            drive_id,
+            mode,
+            cleanup_mode,
+            total_items=len(items),
+            remaining_items=items,
+        )
+        self._get_job_cancel_event(job_id)
         self._q.put({
             "kind": "recovery_job",
             "job_id": job_id,
@@ -389,20 +459,108 @@ class RecoveryWorker:
         })
         return job_id
 
-    def cancel_job(self, job_id: str) -> None:
-        self._cancel_jobs.add(job_id)
-        if self._active_job_id != job_id:
-            self.db.update_job(job_id, status="cancelled", finished_kst=get_kst_now_str())
+    def cancel_job(self, job_id: str) -> dict:
+        with self._cancel_lock:
+            self._cancel_jobs.add(job_id)
+            ev = self._job_cancel_events.get(job_id)
+            if ev is None:
+                ev = threading.Event()
+                self._job_cancel_events[job_id] = ev
+            ev.set()
+        if self._active_job_id == job_id:
+            self.db.update_job(job_id, current_stage="cancelling")
+            self.log(f"[Job Cancel Requested] {job_id} — 즉시 중지 시그널 발송")
+            return {"job_id": job_id, "state": "cancelling"}
+        self.db.update_job(
+            job_id,
+            status="cancelled",
+            current_stage="cancelled",
+            finished_kst=get_kst_now_str(),
+        )
+        self.log(f"[Job Cancelled] {job_id} (대기열에서 즉시 취소)")
+        return {"job_id": job_id, "state": "cancelled"}
+
+    def cancel_all_jobs(self) -> dict:
+        ids = self.db.list_active_or_queued_job_ids()
+        if self._active_job_id and self._active_job_id not in ids:
+            ids.insert(0, self._active_job_id)
+        results = []
+        for jid in ids:
+            results.append(self.cancel_job(jid))
+        return {"cancelled_ids": ids, "count": len(ids), "results": results}
+
+    def resume_job(self, job_id: str) -> dict:
+        jb = self.db.get_job(job_id, item_limit=1)
+        if not jb:
+            raise ValueError("작업을 찾을 수 없습니다.")
+        if jb.get("status") in ("running", "queued"):
+            raise ValueError("실행 중이거나 대기 중인 작업은 이어하기할 수 없습니다.")
+        rem = self.db.get_job_remaining_items(job_id)
+        if not rem:
+            raise ValueError("이어하기할 잔여 미처리 항목이 없습니다.")
+
+        # Filter out any item already recorded in job_items for this job_id
+        done_rows = self.db.get_job_items(job_id, limit=50000)
+        done_keys = set()
+        for dr in done_rows:
+            if dr.get("file_id"):
+                done_keys.add(("fid", dr["file_id"]))
+            if dr.get("source_path"):
+                done_keys.add(("path", dr["source_path"]))
+
+        src_type = jb.get("source_type", "nas")
+        filtered: list[dict] = []
+        skipped_done = 0
+        for it in rem:
+            fid = it.get("file_id", "")
+            sp = it.get("path", "")
+            if (fid and ("fid", fid) in done_keys) or (sp and ("path", sp) in done_keys):
+                skipped_done += 1
+                continue
+            if src_type == "nas" and len(rem) <= 500 and sp and not resolve_nas_path(sp).is_file():
+                skipped_done += 1
+                continue
+            filtered.append(it)
+
+        if not filtered:
+            self.db.save_job_remaining_items(job_id, [])
+            raise ValueError(f"남은 항목이 이미 모두 처리되었거나 정리되었습니다 (제외 {skipped_done}건).")
+
+        orig_target = jb.get("target", "")
+        if not orig_target.startswith("이어하기("):
+            new_target = f"이어하기({job_id}): {orig_target}"
+        else:
+            new_target = orig_target
+        new_id = self.enqueue_recovery_job(
+            src_type,
+            new_target,
+            filtered,
+            drive_id=jb.get("drive_id", ""),
+            mode=jb.get("mode", "recover_promote"),
+            cleanup_mode=jb.get("cleanup_mode", "keep"),
+        )
+        self.db.save_job_remaining_items(job_id, [])
+        return {"job_id": new_id, "queued_items": len(filtered), "skipped_already_done": skipped_done}
 
     def cancel_scan(self, scan_id: str) -> None:
-        self._cancel_scans.add(scan_id)
+        with self._cancel_lock:
+            self._cancel_scans.add(scan_id)
+            ev = self._scan_cancel_events.get(scan_id)
+            if ev is None:
+                ev = threading.Event()
+                self._scan_cancel_events[scan_id] = ev
+            ev.set()
         if self._active_scan_id != scan_id:
             self.db.finish_scan(scan_id, "cancelled", error="사용자에 의해 스캔이 취소되었습니다.")
 
     def get_queue_status(self) -> dict:
         settings = self.db.get_settings()
+        with self._cancel_lock:
+            cancelling_jobs = sorted(self._cancel_jobs)
         return {
             "active_job_id": self._active_job_id,
+            "active_scan_id": self._active_scan_id,
+            "cancelling_jobs": cancelling_jobs,
             "queued_tasks": self._q.qsize(),
             "watch_enabled": bool(settings.get("watch_enabled")),
             "watch_interval_min": int(settings.get("watch_interval_min", 360)),
@@ -552,15 +710,24 @@ class RecoveryWorker:
         except Exception:
             pass
 
+    def _cleanup_job_staging(self, job_id: str) -> None:
+        for base in (NAS_VOLUME1, NAS_VOLUME2, DATA_DIR / "staging"):
+            st = (base / ".nsm_recovery_staging") if base in (NAS_VOLUME1, NAS_VOLUME2) else base
+            for cand in (st / job_id, st / "gdrive" / job_id):
+                if cand.is_dir():
+                    shutil.rmtree(cand, ignore_errors=True)
+
     def _exec_recovery_job(self, task: dict) -> None:
         job_id = task["job_id"]
+        items = task["items"]
         if job_id in self._cancel_jobs:
-            self.db.update_job(job_id, status="cancelled", finished_kst=get_kst_now_str())
+            self.db.save_job_remaining_items(job_id, items)
+            self.db.update_job(job_id, status="cancelled", current_stage="cancelled", finished_kst=get_kst_now_str())
             return
 
         self._active_job_id = job_id
+        cancel_ev = self._get_job_cancel_event(job_id)
         source_type = task["source_type"]
-        items = task["items"]
         mode = task["mode"]
         cleanup_mode = task["cleanup_mode"]
 
@@ -570,25 +737,47 @@ class RecoveryWorker:
         settings = self.db.get_settings()
         overwrite_existing = bool(settings.get("nas_overwrite_existing", False))
         sibling_cache: dict[tuple[str, str], bytes | None] = {}
+        recovered_jpeg_pool: list[bytes] = []
 
         ok_cnt = fail_cnt = unrec_cnt = promo_cnt = rec_bytes = processed = 0
+        cur_idx = 0
         try:
-            for item in items:
-                if job_id in self._cancel_jobs:
-                    self.db.update_job(job_id, status="cancelled", finished_kst=get_kst_now_str())
-                    self.log(f"[Job Cancelled] {job_id}")
+            for idx, item in enumerate(items):
+                cur_idx = idx
+                if job_id in self._cancel_jobs or cancel_ev.is_set():
+                    remaining = items[idx:]
+                    self.db.save_job_remaining_items(job_id, remaining)
+                    self.db.update_job(
+                        job_id,
+                        status="cancelled",
+                        current_stage="cancelled",
+                        finished_kst=get_kst_now_str(),
+                    )
+                    self.log(f"[Job Cancelled] {job_id} (잔여 {len(remaining)}건 이어하기 보존)")
                     return
 
-                processed += 1
                 if source_type == "nas":
                     res = self._process_single_nas_item(
-                        job_id, item, mode, cleanup_mode, overwrite_existing=overwrite_existing
+                        job_id,
+                        item,
+                        mode,
+                        cleanup_mode,
+                        overwrite_existing=overwrite_existing,
+                        recovered_jpeg_pool=recovered_jpeg_pool,
                     )
                 else:
                     res = self._process_single_gdrive_item(
-                        job_id, item, mode, cleanup_mode, sibling_cache=sibling_cache
+                        job_id,
+                        item,
+                        mode,
+                        cleanup_mode,
+                        sibling_cache=sibling_cache,
+                        cancel_event=cancel_ev,
+                        recovered_jpeg_pool=recovered_jpeg_pool,
                     )
 
+                processed += 1
+                cur_idx = idx + 1
                 self.db.add_job_item(job_id, res)
                 st = res["status"]
                 if st == "ok":
@@ -610,9 +799,12 @@ class RecoveryWorker:
                     promoted_items=promo_cnt,
                     recovered_bytes=rec_bytes,
                     current_file=res.get("orig_name", ""),
-                    current_stage=st,
+                    current_stage="cancelling" if (job_id in self._cancel_jobs or cancel_ev.is_set()) else st,
                 )
+                if processed % 50 == 0:
+                    self.db.save_job_remaining_items(job_id, items[cur_idx:])
 
+            self.db.save_job_remaining_items(job_id, [])
             self.db.update_job(
                 job_id,
                 status="completed",
@@ -623,18 +815,31 @@ class RecoveryWorker:
                 f"[Job Complete] {job_id}: 성공={ok_cnt}, 원본복귀={promo_cnt}, 불가={unrec_cnt}, 실패={fail_cnt} ({rec_bytes/(1024**2):.1f} MB)"
             )
         except JobCancelledError:
+            remaining = items[cur_idx:]
+            self.db.save_job_remaining_items(job_id, remaining)
             self.db.update_job(
                 job_id,
                 status="cancelled",
                 finished_kst=get_kst_now_str(),
                 current_stage="cancelled",
             )
-            self.log(f"[Job Cancelled] {job_id} (즉시 중단)")
+            self.log(f"[Job Cancelled] {job_id} (즉시 중단, 잔여 {len(remaining)}건 이어하기 보존)")
         except Exception as e:
-            self.db.update_job(job_id, status="failed", error=str(e)[:400], finished_kst=get_kst_now_str())
-            self.log(f"[Job Failed] {job_id}: {e}")
+            remaining = items[cur_idx:]
+            self.db.save_job_remaining_items(job_id, remaining)
+            self.db.update_job(
+                job_id,
+                status="failed",
+                error=str(e)[:400],
+                current_stage="failed",
+                finished_kst=get_kst_now_str(),
+            )
+            self.log(f"[Job Failed] {job_id}: {e} (잔여 {len(remaining)}건 이어하기 보존)")
         finally:
-            self._cancel_jobs.discard(job_id)
+            self._cleanup_job_staging(job_id)
+            with self._cancel_lock:
+                self._cancel_jobs.discard(job_id)
+                self._job_cancel_events.pop(job_id, None)
             self._active_job_id = None
 
     def _get_quarantine_dest(self, src_path: Path, staging_root: Path) -> Path:
@@ -660,7 +865,14 @@ class RecoveryWorker:
         return q_dest
 
     def _process_single_nas_item(
-        self, job_id: str, item: dict, mode: str, cleanup_mode: str, *, overwrite_existing: bool = False
+        self,
+        job_id: str,
+        item: dict,
+        mode: str,
+        cleanup_mode: str,
+        *,
+        overwrite_existing: bool = False,
+        recovered_jpeg_pool: list[bytes] | None = None,
     ) -> dict:
         nsm_disp = item.get("path", "")
         src_path = resolve_nas_path(nsm_disp)
@@ -696,7 +908,8 @@ class RecoveryWorker:
             base_rec["error"] = "원본 .nsm 파일을 찾을 수 없습니다."
             return base_rec
 
-        if not harr.recoverable and not (harr.category == "image"):
+        allow_footerless = (not harr.harr_valid) and nsm_size >= 512
+        if not harr.recoverable and not (harr.category == "image") and not allow_footerless:
             base_rec["status"] = "unrecoverable"
             base_rec["error"] = harr.recover_reason
             return base_rec
@@ -710,8 +923,11 @@ class RecoveryWorker:
         try:
             src_mtime = src_path.stat().st_mtime
             cancel_fn = lambda: job_id in self._cancel_jobs
+            fallback_sib = None
+            if harr.category == "image" and recovered_jpeg_pool:
+                fallback_sib = recovered_jpeg_pool[-1]
             method, verify = recover_and_verify_file(
-                str(src_path), str(staged_out), harr, cancel_check=cancel_fn
+                str(src_path), str(staged_out), harr, sibling_head_bytes=fallback_sib, cancel_check=cancel_fn
             )
             promoted_ext = str(verify.get("promoted_ext") or "").strip()
             if promoted_ext and not orig_name.lower().endswith(promoted_ext.lower()):
@@ -721,9 +937,24 @@ class RecoveryWorker:
                 staged_out = new_staged
                 orig_name = new_orig_name
                 base_rec["orig_name"] = orig_name
+            if verify.get("inferred_category"):
+                base_rec["category"] = str(verify["inferred_category"])
             out_sz = staged_out.stat().st_size
             if out_sz <= 0:
                 raise RuntimeError("복구 출력 파일 크기가 0바이트입니다.")
+            if (
+                recovered_jpeg_pool is not None
+                and orig_name.lower().endswith((".jpg", ".jpeg"))
+                and len(recovered_jpeg_pool) < 12
+                and out_sz > 4096
+            ):
+                try:
+                    with open(staged_out, "rb") as jf:
+                        jhead = jf.read(min(65536, out_sz))
+                    if jhead.startswith(b"\xff\xd8\xff"):
+                        recovered_jpeg_pool.append(jhead)
+                except OSError:
+                    pass
 
             base_rec.update({
                 "status": "ok",
@@ -815,6 +1046,8 @@ class RecoveryWorker:
         cleanup_mode: str,
         *,
         sibling_cache: dict[tuple[str, str], bytes | None] | None = None,
+        cancel_event: threading.Event | None = None,
+        recovered_jpeg_pool: list[bytes] | None = None,
     ) -> dict:
         file_id = item.get("file_id", "")
         drive_id = item.get("drive_id", "")
@@ -822,23 +1055,19 @@ class RecoveryWorker:
         nsm_name = item.get("name", "")
         src_disp = item.get("path", nsm_name)
         file_size = int(item.get("size", 0) or 0)
+        cancel_fn = lambda: (job_id in self._cancel_jobs) or (cancel_event is not None and cancel_event.is_set())
 
         harr_dict = item.get("harr") or {}
-        if not harr_dict.get("harr_valid") and file_id and file_size >= 50:
-            harr = self.gdrive.peek_harr_footer(file_id, file_size, nsm_name)
-        else:
-            harr = HarrInfo(**harr_dict) if harr_dict else HarrInfo(False, file_size)
-
-        orig_name, _ = resolve_recovered_name(nsm_name, harr.orig_ext)
+        init_orig, _ = resolve_recovered_name(nsm_name, str(harr_dict.get("orig_ext") or ""))
         base_rec = {
             "source_path": src_disp,
             "file_id": file_id,
             "parent_id": parent_id,
-            "orig_name": orig_name,
-            "category": harr.category,
-            "orig_size": harr.orig_size,
+            "orig_name": init_orig,
+            "category": str(harr_dict.get("category") or "other"),
+            "orig_size": int(harr_dict.get("orig_size") or 0),
             "nsm_size": file_size,
-            "enc_len": harr.enc_len,
+            "enc_len": int(harr_dict.get("enc_len") or 0),
             "status": "failed",
             "promoted": False,
             "cleaned": False,
@@ -848,16 +1077,8 @@ class RecoveryWorker:
             base_rec["error"] = "Google Drive file_id 누락"
             return base_rec
 
-        if not harr.recoverable:
-            base_rec["status"] = "unrecoverable"
-            base_rec["error"] = harr.recover_reason
-            return base_rec
-
         stage_dir = get_gdrive_staging_dir() / job_id / file_id
-        stage_dir.mkdir(parents=True, exist_ok=True)
-        local_nsm = stage_dir / nsm_name
-        local_out = stage_dir / orig_name
-
+        orig_name = init_orig
         last_cb_ts = [0.0]
 
         def _make_transfer_cb(label: str):
@@ -875,29 +1096,104 @@ class RecoveryWorker:
             return _cb
 
         try:
-            cancel_fn = lambda: job_id in self._cancel_jobs
+            if cancel_fn():
+                raise JobCancelledError("사용자에 의해 작업이 취소되었습니다.")
+
+            if not harr_dict.get("harr_valid") and file_size >= 50:
+                try:
+                    harr = self.gdrive.peek_harr_footer(file_id, file_size, nsm_name, cancel_event=cancel_event)
+                except TypeError:
+                    harr = self.gdrive.peek_harr_footer(file_id, file_size, nsm_name)
+            else:
+                harr = HarrInfo(**harr_dict) if harr_dict else HarrInfo(False, file_size)
+
+            orig_name, _ = resolve_recovered_name(nsm_name, harr.orig_ext)
+            base_rec.update({
+                "orig_name": orig_name,
+                "category": harr.category,
+                "orig_size": harr.orig_size,
+                "enc_len": harr.enc_len,
+            })
+
+            # Track 1/3/10: Pre-download Range probe to avoid downloading unrecoverable files (v0x17 <1MB, 96GB NSP/XCI, footerless noise)
+            allow_footerless = False
+            if not harr.harr_valid and file_size >= 4096:
+                if hasattr(self.gdrive, "probe_footerless_magic"):
+                    fl_ok, fl_reason = self.gdrive.probe_footerless_magic(
+                        file_id, file_size, cancel_event=cancel_event
+                    )
+                    if fl_ok:
+                        allow_footerless = True
+                    else:
+                        base_rec["status"] = "unrecoverable"
+                        base_rec["error"] = fl_reason
+                        return base_rec
+
+            if not harr.recoverable and not allow_footerless:
+                base_rec["status"] = "unrecoverable"
+                base_rec["error"] = harr.recover_reason
+                return base_rec
+
+            if harr.harr_valid and harr.recoverable and hasattr(self.gdrive, "preprobe_gdrive_recoverable"):
+                ok_probe, probe_reason = self.gdrive.preprobe_gdrive_recoverable(
+                    file_id, file_size, harr, cancel_event=cancel_event
+                )
+                if not ok_probe:
+                    base_rec["status"] = "unrecoverable"
+                    base_rec["error"] = probe_reason
+                    self.log(f"[GDrive PreProbe Skip] {orig_name}: {probe_reason}")
+                    return base_rec
+
+            stage_dir.mkdir(parents=True, exist_ok=True)
+            local_nsm = stage_dir / nsm_name
+            local_out = stage_dir / orig_name
+
             self.db.update_job(job_id, current_file=orig_name, current_stage="gdrive_downloading")
             try:
                 self.gdrive.download_file(
-                    file_id, local_nsm, expected_size=file_size,
-                    progress_cb=_make_transfer_cb("다운로드 중"), cancel_check=cancel_fn,
+                    file_id,
+                    local_nsm,
+                    expected_size=file_size,
+                    progress_cb=_make_transfer_cb("다운로드 중"),
+                    cancel_check=cancel_fn,
+                    cancel_event=cancel_event,
                 )
             except TypeError:
                 self.gdrive.download_file(
-                    file_id, local_nsm, expected_size=file_size,
+                    file_id,
+                    local_nsm,
+                    expected_size=file_size,
                     progress_cb=_make_transfer_cb("다운로드 중"),
                 )
 
             sibling_head = None
             if harr.category in ("video", "image"):
-                cache_key = (parent_id, harr.category)
+                ext_tag = ".mkv" if harr.orig_ext == ".mkv" else ""
+                cache_key = (parent_id, f"{harr.category}{ext_tag}")
                 if sibling_cache is not None and cache_key in sibling_cache:
                     sibling_head = sibling_cache[cache_key]
                 else:
-                    exts = (".mp4", ".mov", ".m4v") if harr.category == "video" else (".jpg", ".jpeg")
-                    sibling_head = self.gdrive.find_sibling_head(parent_id, drive_id, exts)
+                    if harr.category == "image":
+                        exts = (".jpg", ".jpeg")
+                    elif harr.orig_ext == ".mkv":
+                        exts = (".mkv",)
+                    else:
+                        exts = (".mp4", ".mov", ".m4v")
+                    try:
+                        sibling_head = self.gdrive.find_sibling_head(
+                            parent_id,
+                            drive_id,
+                            exts,
+                            include_tail=(harr.category == "video" and harr.orig_ext != ".mkv"),
+                            search_cousins=(harr.category == "image" or harr.orig_ext == ".mkv"),
+                            cancel_event=cancel_event,
+                        )
+                    except TypeError:
+                        sibling_head = self.gdrive.find_sibling_head(parent_id, drive_id, exts)
                     if sibling_cache is not None:
                         sibling_cache[cache_key] = sibling_head
+                if sibling_head is None and harr.category == "image" and recovered_jpeg_pool:
+                    sibling_head = recovered_jpeg_pool[-1]
 
             self.db.update_job(job_id, current_file=orig_name, current_stage="recovering_and_verifying")
             method, verify = recover_and_verify_file(
@@ -911,7 +1207,23 @@ class RecoveryWorker:
                 local_out = new_local_out
                 orig_name = new_orig_name
                 base_rec["orig_name"] = orig_name
+            if verify.get("inferred_category"):
+                base_rec["category"] = str(verify["inferred_category"])
             out_sz = local_out.stat().st_size
+
+            if (
+                recovered_jpeg_pool is not None
+                and orig_name.lower().endswith((".jpg", ".jpeg"))
+                and len(recovered_jpeg_pool) < 12
+                and out_sz > 4096
+            ):
+                try:
+                    with open(local_out, "rb") as jf:
+                        jhead = jf.read(min(65536, out_sz))
+                    if jhead.startswith(b"\xff\xd8\xff"):
+                        recovered_jpeg_pool.append(jhead)
+                except OSError:
+                    pass
 
             base_rec.update({
                 "status": "ok",
@@ -924,8 +1236,13 @@ class RecoveryWorker:
                 self.db.update_job(job_id, current_file=orig_name, current_stage="gdrive_uploading_verifying")
                 try:
                     uploaded = self.gdrive.upload_recovered_file(
-                        local_out, orig_name, parent_id, drive_id=drive_id,
-                        progress_cb=_make_transfer_cb("업로드 중"), cancel_check=cancel_fn,
+                        local_out,
+                        orig_name,
+                        parent_id,
+                        drive_id=drive_id,
+                        progress_cb=_make_transfer_cb("업로드 중"),
+                        cancel_check=cancel_fn,
+                        cancel_event=cancel_event,
                     )
                 except TypeError:
                     uploaded = self.gdrive.upload_recovered_file(local_out, orig_name, parent_id)

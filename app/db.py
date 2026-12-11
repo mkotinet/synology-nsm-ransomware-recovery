@@ -149,6 +149,11 @@ class Database:
             cols = {r[1] for r in conn.execute("PRAGMA table_info(job_items)").fetchall()}
             if "nsm_size" not in cols:
                 conn.execute("ALTER TABLE job_items ADD COLUMN nsm_size INTEGER DEFAULT 0")
+            job_cols = {r[1] for r in conn.execute("PRAGMA table_info(jobs)").fetchall()}
+            if "remaining_items_json" not in job_cols:
+                conn.execute("ALTER TABLE jobs ADD COLUMN remaining_items_json TEXT DEFAULT ''")
+            if "remaining_count" not in job_cols:
+                conn.execute("ALTER TABLE jobs ADD COLUMN remaining_count INTEGER DEFAULT 0")
             now = get_kst_now_str()
             for k, v in DEFAULT_SETTINGS.items():
                 conn.execute(
@@ -334,15 +339,49 @@ class Database:
         mode: str,
         cleanup_mode: str,
         total_items: int = 0,
+        remaining_items: list[dict] | None = None,
     ) -> None:
+        rem_list = remaining_items if remaining_items is not None else []
+        rem_json = json.dumps(rem_list, ensure_ascii=False) if rem_list else ""
         with self._lock, self._connect() as conn:
             conn.execute(
                 """
-                INSERT INTO jobs (id, source_type, target, drive_id, mode, cleanup_mode, status, created_kst, total_items)
-                VALUES (?, ?, ?, ?, ?, ?, 'queued', ?, ?)
+                INSERT INTO jobs (
+                    id, source_type, target, drive_id, mode, cleanup_mode, status, created_kst,
+                    total_items, remaining_items_json, remaining_count
+                ) VALUES (?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?)
                 """,
-                (job_id, source_type, target, drive_id, mode, cleanup_mode, get_kst_now_str(), total_items),
+                (
+                    job_id, source_type, target, drive_id, mode, cleanup_mode,
+                    get_kst_now_str(), total_items, rem_json, len(rem_list),
+                ),
             )
+
+    def save_job_remaining_items(self, job_id: str, remaining_items: list[dict]) -> None:
+        rem_json = json.dumps(remaining_items, ensure_ascii=False) if remaining_items else ""
+        with self._lock, self._connect() as conn:
+            conn.execute(
+                "UPDATE jobs SET remaining_items_json = ?, remaining_count = ? WHERE id = ?",
+                (rem_json, len(remaining_items), job_id),
+            )
+
+    def get_job_remaining_items(self, job_id: str) -> list[dict]:
+        with self._lock, self._connect() as conn:
+            row = conn.execute("SELECT remaining_items_json FROM jobs WHERE id = ?", (job_id,)).fetchone()
+            if not row or not row["remaining_items_json"]:
+                return []
+            try:
+                data = json.loads(row["remaining_items_json"])
+                return data if isinstance(data, list) else []
+            except Exception:
+                return []
+
+    def list_active_or_queued_job_ids(self) -> list[str]:
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT id FROM jobs WHERE status IN ('running', 'queued') ORDER BY rowid ASC"
+            ).fetchall()
+            return [r["id"] for r in rows]
 
     def update_job(self, job_id: str, **fields: Any) -> None:
         if not fields:
@@ -383,12 +422,30 @@ class Database:
 
     def list_jobs(self, limit: int = 30) -> list[dict]:
         with self._lock, self._connect() as conn:
-            rows = conn.execute("SELECT * FROM jobs ORDER BY rowid DESC LIMIT ?", (limit,)).fetchall()
+            rows = conn.execute(
+                """
+                SELECT id, source_type, target, drive_id, mode, cleanup_mode, status,
+                       created_kst, started_kst, finished_kst, total_items, processed_items,
+                       ok_items, fail_items, unrecoverable_items, promoted_items, recovered_bytes,
+                       current_file, current_stage, error, remaining_count
+                FROM jobs ORDER BY rowid DESC LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
             return [dict(r) for r in rows]
 
     def get_job(self, job_id: str, item_limit: int = 1000, item_status: str | None = None) -> dict | None:
         with self._lock, self._connect() as conn:
-            row = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
+            row = conn.execute(
+                """
+                SELECT id, source_type, target, drive_id, mode, cleanup_mode, status,
+                       created_kst, started_kst, finished_kst, total_items, processed_items,
+                       ok_items, fail_items, unrecoverable_items, promoted_items, recovered_bytes,
+                       current_file, current_stage, error, remaining_count
+                FROM jobs WHERE id = ?
+                """,
+                (job_id,),
+            ).fetchone()
             if not row:
                 return None
             d = dict(row)

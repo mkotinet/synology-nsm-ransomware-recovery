@@ -1,8 +1,8 @@
-const CACHE_NAME = 'nsm-recovery-hub-v2.4.2';
+const CACHE_NAME = 'nsm-recovery-hub-v2.5.0';
 const APP_SHELL = [
   '/',
-  '/static/style.css?v=2.4.2',
-  '/static/app.js?v=2.4.2',
+  '/static/style.css?v=2.5.0',
+  '/static/app.js?v=2.5.0',
   '/static/icons/icon-192.png',
   '/static/icons/icon-512.png'
 ];

@@ -441,45 +441,62 @@ def recover_avi_file(
         if movi_sz < 128:
             raise UnrecoverableFormatError("AVI movi 페이로드가 너무 작습니다.")
 
-        # When neither MPEG-4 VOL nor H.264 SPS survived in-band (e.g. DIV3/MSMPEG4v3, MP43, MJPG), probe FourCC + WxH via ffmpeg
-        if not spec.get("vol_found") and not spec.get("h264_found") and shutil.which("ffmpeg"):
+        # Track 7 Fix: ALWAYS test initial FourCC/WxH with FFmpeg -xerror first (even when false VOL matched!),
+        # and run full FourCC + WxH grid probe if initial spec fails decoding!
+        if shutil.which("ffmpeg"):
             mini_len = min(movi_sz, 2 * 1024 * 1024)
             src.seek(movi_start)
             mini_movi = src.read(mini_len)
             mini_avi = tmp_out + ".mini.avi"
-            fourcc_cands = (
-                [b"XVID", b"DX50", b"DIV3", b"MP43", b"DIV4", b"MJPG", b"WMV2", b"WMV3", b"H264"]
-                if spec.get("has_mpeg4_vop")
-                else [b"DIV3", b"MP43", b"DIV4", b"DX50", b"XVID", b"MJPG", b"WMV2", b"WMV3", b"H264"]
-            )
-            wh_cands: list[tuple[int, int]] = [(spec["width"], spec["height"])]
-            for wh in ((640, 480), (640, 360), (640, 352), (720, 480), (512, 384), (704, 396), (576, 432), (1280, 720)):
-                if wh not in wh_cands:
-                    wh_cands.append(wh)
-            found_probe = False
             try:
-                for fcc in fourcc_cands:
-                    if found_probe:
-                        break
-                    # For non-MPEG4 codecs like DIV3/MP43/WMV, resolution is required by decoder; test standard WxH grid
-                    grid = wh_cands if fcc in (b"DIV3", b"MP43", b"DIV4", b"WMV2", b"WMV3") else [wh_cands[0]]
-                    for cw, ch in grid:
-                        _check_cancel(cancel_check)
-                        probe_spec = dict(spec, video_fourcc=fcc, width=cw, height=ch)
-                        with open(mini_avi, "wb") as mf:
-                            mf.write(_build_avi_header(probe_spec, len(mini_movi)))
-                            mf.write(mini_movi)
-                        pr = _run_ffmpeg(
-                            ["ffmpeg", "-v", "error", "-xerror", "-i", mini_avi, "-map", "0:v:0", "-frames:v", "8", "-f", "null", "-"],
-                            timeout=12,
-                            cancel_check=cancel_check,
-                        )
-                        if pr.returncode == 0 and not (pr.stderr or "").strip():
-                            spec["video_fourcc"] = fcc
-                            spec["width"] = cw
-                            spec["height"] = ch
-                            found_probe = True
+                need_probe = True
+                if spec.get("vol_found") or spec.get("h264_found"):
+                    with open(mini_avi, "wb") as mf:
+                        mf.write(_build_avi_header(spec, len(mini_movi)))
+                        mf.write(mini_movi)
+                    pr0 = _run_ffmpeg(
+                        ["ffmpeg", "-v", "error", "-xerror", "-i", mini_avi, "-map", "0:v:0", "-frames:v", "8", "-f", "null", "-"],
+                        timeout=12,
+                        cancel_check=cancel_check,
+                    )
+                    if pr0.returncode == 0 and not (pr0.stderr or "").strip():
+                        need_probe = False
+
+                if need_probe:
+                    fourcc_cands = (
+                        [b"XVID", b"DX50", b"DIVX", b"DIV3", b"MP43", b"DIV4", b"MJPG", b"WMV2", b"WMV3", b"H264"]
+                        if spec.get("has_mpeg4_vop")
+                        else [b"DIV3", b"MP43", b"DIV4", b"DX50", b"XVID", b"DIVX", b"MJPG", b"WMV2", b"WMV3", b"H264"]
+                    )
+                    wh_cands: list[tuple[int, int]] = [(spec["width"], spec["height"])]
+                    for wh in (
+                        (640, 480), (640, 360), (640, 352), (640, 272), (720, 480), (720, 400),
+                        (704, 396), (576, 432), (512, 384), (480, 360), (352, 240), (1280, 720),
+                    ):
+                        if wh not in wh_cands:
+                            wh_cands.append(wh)
+                    found_probe = False
+                    for fcc in fourcc_cands:
+                        if found_probe:
                             break
+                        grid = wh_cands if fcc in (b"DIV3", b"MP43", b"DIV4", b"WMV2", b"WMV3") else wh_cands[:4]
+                        for cw, ch in grid:
+                            _check_cancel(cancel_check)
+                            probe_spec = dict(spec, video_fourcc=fcc, width=cw, height=ch)
+                            with open(mini_avi, "wb") as mf:
+                                mf.write(_build_avi_header(probe_spec, len(mini_movi)))
+                                mf.write(mini_movi)
+                            pr = _run_ffmpeg(
+                                ["ffmpeg", "-v", "error", "-xerror", "-i", mini_avi, "-map", "0:v:0", "-frames:v", "8", "-f", "null", "-"],
+                                timeout=12,
+                                cancel_check=cancel_check,
+                            )
+                            if pr.returncode == 0 and not (pr.stderr or "").strip():
+                                spec["video_fourcc"] = fcc
+                                spec["width"] = cw
+                                spec["height"] = ch
+                                found_probe = True
+                                break
             finally:
                 if os.path.exists(mini_avi):
                     try:
