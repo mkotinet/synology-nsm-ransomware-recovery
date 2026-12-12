@@ -1354,7 +1354,7 @@ def recover_and_verify_archive(
                         ET.fromstring(zver.read(req))
 
     if (has_encrypted_or_exotic or large_or_zip64) and shutil.which("7z"):
-        r7 = subprocess.run(["7z", "l", "-slt", out_path], capture_output=True, text=True, timeout=60)
+        r7 = run_cancellable_subproc(["7z", "l", "-slt", out_path], timeout=60, cancel_check=cancel_check)
         if r7.returncode != 0 or "Errors:" in (r7.stdout + r7.stderr):
             raise RuntimeError(f"7z ZIP64/AES structure check failed: {(r7.stderr or r7.stdout)[:200]}")
 

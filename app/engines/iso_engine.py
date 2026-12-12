@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import bz2
+import lzma
 import os
 from pathlib import Path
 import plistlib
@@ -223,6 +224,8 @@ def _decode_dmg_blkx_to_raw(
                         dec = zlib.decompress(raw_chunk)
                     elif ctype == 0x80000006:  # Bzip2
                         dec = bz2.decompress(raw_chunk)
+                    elif ctype == 0x80000008:  # LZMA
+                        dec = lzma.decompress(raw_chunk)
                     else:
                         return False, ok_chunks, zeroed_chunks
                 except Exception:
@@ -282,25 +285,62 @@ def _recover_dmg(
             )
             extracted_files = [p for p in Path(xdir).rglob("*") if p.is_file() and p.stat().st_size > 0]
 
-            # If 7z extracted a .hfs/.hfsx partition image or failed on chunk 0, try Python blkx -> HFS+ extraction
-            hfs_part = os.path.join(work_dir, "partition.hfs")
-            ok_blkx, ok_chunks, zero_chunks = _decode_dmg_blkx_to_raw(
-                out_path, hfs_part, enc_len, orig_size, cancel_check=cancel_check
-            )
-            if ok_blkx and os.path.isfile(hfs_part) and os.path.getsize(hfs_part) > 4096:
-                hfs_xdir = os.path.join(work_dir, "hfs_out")
-                os.makedirs(hfs_xdir, exist_ok=True)
+            # Step 2a: If 7z -tdmg extracted partition slices (e.g. 4.hfs / 2.apfs), unpack inner HFS+/APFS app files!
+            inner_xdir = os.path.join(work_dir, "inner_fs")
+            os.makedirs(inner_xdir, exist_ok=True)
+            part_candidates = [
+                p for p in extracted_files
+                if p.suffix.lower() in (".hfs", ".hfsx", ".apfs", ".img", ".fat", ".ntfs", ".iso")
+                and p.stat().st_size > 65536
+            ]
+            for part_p in sorted(part_candidates, key=lambda p: p.stat().st_size, reverse=True)[:2]:
+                _check_cancel(cancel_check)
                 run_cancellable_subproc(
-                    [seven_z, "x", "-thfs", "-y", f"-o{hfs_xdir}", hfs_part], timeout=600, cancel_check=cancel_check
+                    [seven_z, "x", "-y", f"-o{inner_xdir}", str(part_p)], timeout=600, cancel_check=cancel_check
                 )
-                hfs_files = [p for p in Path(hfs_xdir).rglob("*") if p.is_file() and p.stat().st_size > 0]
-                if len(hfs_files) >= len(extracted_files) and len(hfs_files) > 0:
-                    xdir = hfs_xdir
-                    extracted_files = hfs_files
+            inner_files = [p for p in Path(inner_xdir).rglob("*") if p.is_file() and p.stat().st_size > 0]
+            used_inner_fs = False
+            if inner_files:
+                xdir = inner_xdir
+                extracted_files = inner_files
+                used_inner_fs = True
+
+            # Step 2b: If 7z -tdmg could not unpack inner FS (e.g., chunk 0 damaged), try Python blkx -> HFS+ extraction
+            ok_chunks = 0
+            zero_chunks = 0
+            if not used_inner_fs:
+                hfs_part = os.path.join(work_dir, "partition.hfs")
+                ok_blkx, ok_chunks, zero_chunks = _decode_dmg_blkx_to_raw(
+                    out_path, hfs_part, enc_len, orig_size, cancel_check=cancel_check
+                )
+                if ok_blkx and os.path.isfile(hfs_part) and os.path.getsize(hfs_part) > 4096:
+                    hfs_xdir = os.path.join(work_dir, "hfs_out")
+                    os.makedirs(hfs_xdir, exist_ok=True)
+                    run_cancellable_subproc(
+                        [seven_z, "x", "-thfs", "-y", f"-o{hfs_xdir}", hfs_part], timeout=600, cancel_check=cancel_check
+                    )
+                    hfs_files = [p for p in Path(hfs_xdir).rglob("*") if p.is_file() and p.stat().st_size > 0]
+                    if hfs_files:
+                        xdir = hfs_xdir
+                        extracted_files = hfs_files
+                        used_inner_fs = True
 
             if extracted_files:
+                # Guard against all-zero partition slices
+                has_nonzero = False
+                for p in sorted(extracted_files, key=lambda x: x.stat().st_size, reverse=True)[:3]:
+                    with open(p, "rb") as chk_f:
+                        sample = chk_f.read(65536)
+                        if any(sample):
+                            has_nonzero = True
+                            break
+                if not has_nonzero:
+                    raise UnrecoverableFormatError("DMG 추출 파티션이 모두 0으로 채워져 복구할 수 없습니다.")
+
                 zip_tmp = os.path.join(work_dir, "recovered_dmg.zip")
-                with zipfile.ZipFile(zip_tmp, "w", compression=zipfile.ZIP_STORED, allowZip64=True) as zout:
+                with zipfile.ZipFile(
+                    zip_tmp, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=1, allowZip64=True
+                ) as zout:
                     for p in sorted(extracted_files):
                         _check_cancel(cancel_check)
                         zout.write(p, p.relative_to(xdir).as_posix())
@@ -308,11 +348,17 @@ def _recover_dmg(
                     cnt = len(zchk.infolist())
                 if cnt > 0:
                     shutil.move(zip_tmp, out_path)
-                    return f"dmg_blkx_salvage({cnt}files)", {
+                    tag = "dmg_fs_extract" if used_inner_fs else "dmg_part_salvage"
+                    detail = (
+                        f"macOS DMG 내부 HFS+/APFS 파일 추출 완료 ({cnt}개 파일, ZIP 압축)"
+                        if used_inner_fs
+                        else f"macOS DMG 파티션 이미지 추출 복구 완료 ({cnt}개 파티션, blkx={ok_chunks}청크 정상/{zero_chunks}청크 0-패딩)"
+                    )
+                    return f"{tag}({cnt}files)", {
                         "ok": True,
                         "files": cnt,
                         "promoted_ext": ".zip",
-                        "detail": f"macOS DMG HFS+ 추출 복구 완료 ({cnt}개 파일, blkx={ok_chunks}청크 정상/{zero_chunks}청크 0-패딩)",
+                        "detail": detail,
                     }
 
     raise UnrecoverableFormatError("DMG koly 트레일러는 존재하나 HFS+/APFS 콘텐츠 추출에 실패했습니다.")
