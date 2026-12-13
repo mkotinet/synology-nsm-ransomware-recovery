@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
-  <meta name="app-version" content="2.5.0">
+  <meta name="app-version" content="2.5.1">
   <meta name="theme-color" content="#0b0f17">
   <meta name="mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-capable" content="yes">
@@ -12,7 +12,7 @@
   <link rel="manifest" href="/manifest.json">
   <link rel="icon" type="image/png" sizes="192x192" href="/static/icons/icon-192.png">
   <link rel="apple-touch-icon" sizes="180x180" href="/static/icons/apple-touch-icon.png">
-  <link rel="stylesheet" href="/static/style.css?v=2.5.0">
+  <link rel="stylesheet" href="/static/style.css?v=2.5.1">
 </head>
 <body>
   <!-- 0) 비인가자 정보 노출 원천 차단 인증 게이트웨이 -->
@@ -506,36 +506,67 @@
     </main>
   </div>
 
-  <!-- 작업 상세 내역 모달 (Rule 17 Mobile Zero-Cut 90dvh) -->
+  <!-- 작업 상세 내역 모달 (Rule 17 Mobile Zero-Cut 90dvh + Resizable + Auto-Fit Columns) -->
   <div class="modal-backdrop hidden" id="modalJobDetail">
-    <div class="modal-sheet">
-      <div class="modal-header">
-        <h3 id="modalJobTitle">작업 상세 결과</h3>
-        <button type="button" class="btn-close-modal" id="btnCloseJobModal">✕</button>
-      </div>
-      <div class="modal-body">
-        <p class="muted-text" id="modalJobSummary"></p>
-        <div class="filter-pills" id="modalJobStatusPills" style="margin-top: 8px;">
-          <button type="button" class="pill-btn active" data-job-status="all">전체</button>
-          <button type="button" class="pill-btn" data-job-status="ok">✅ 성공</button>
-          <button type="button" class="pill-btn" data-job-status="failed">⚠️ 실패</button>
-          <button type="button" class="pill-btn" data-job-status="unrecoverable">⛔ 불가</button>
+    <div class="modal-sheet modal-sheet-job" id="modalJobSheet" role="dialog" aria-modal="true" aria-labelledby="modalJobTitle">
+      <div class="modal-header modal-header-job" id="modalJobHeader">
+        <div class="modal-title-wrap">
+          <h3 id="modalJobTitle">작업 상세 결과</h3>
         </div>
-        <div class="table-wrap" style="margin-top: 10px;">
-          <table class="data-table">
+        <div class="modal-header-actions">
+          <button type="button" class="btn-chip btn-modal-tool hide-sm" id="btnJobAutoFit" title="표시된 항목 길이에 맞춰 각 열 간격 자동 정리">📐 간격 정리</button>
+          <button type="button" class="btn-chip btn-modal-tool hide-sm" id="btnJobModalSize" title="작업 상세 창 확대/보통 전환">⛶ 최대화</button>
+          <button type="button" class="btn-chip btn-modal-tool hide-sm hidden" id="btnJobModalResetSize" title="기본 창 크기로 복원">↺ 초기화</button>
+          <button type="button" class="btn-close-modal" id="btnCloseJobModal" aria-label="작업 상세 닫기">✕</button>
+        </div>
+      </div>
+      <div class="modal-body modal-body-job">
+        <div class="job-detail-controls">
+          <p class="muted-text job-detail-summary" id="modalJobSummary"></p>
+          <div class="job-detail-toolbar">
+            <div class="filter-pills" id="modalJobStatusPills">
+              <button type="button" class="pill-btn active" data-job-status="all">전체</button>
+              <button type="button" class="pill-btn" data-job-status="ok">✅ 성공</button>
+              <button type="button" class="pill-btn" data-job-status="failed">⚠️ 실패</button>
+              <button type="button" class="pill-btn" data-job-status="unrecoverable">⛔ 불가</button>
+            </div>
+            <input type="search" id="modalJobSearch" class="toolbar-search job-detail-search" placeholder="🔍 파일명·엔진·증거 필터..." aria-label="작업 상세 항목 검색">
+          </div>
+        </div>
+        <div class="table-wrap job-detail-table-wrap" id="jobDetailTableWrap" tabindex="0" role="region" aria-labelledby="modalJobTitle">
+          <table class="data-table job-detail-table" id="jobDetailTable">
+            <colgroup id="jobDetailColgroup">
+              <col data-col-idx="0">
+              <col data-col-idx="1">
+              <col data-col-idx="2">
+              <col data-col-idx="3">
+              <col data-col-idx="4">
+              <col data-col-idx="5">
+            </colgroup>
             <thead>
-              <tr><th>파일명</th><th>카테고리</th><th>상태</th><th>복구 엔진</th><th>검증 증거</th><th>원복/정리</th></tr>
+              <tr>
+                <th scope="col"><span class="th-label">파일명</span><span class="col-resizer" data-resize-col="0" title="드래그하여 열 너비 조정 (더블클릭: 자동 정리)" aria-hidden="true"></span></th>
+                <th scope="col" class="th-center"><span class="th-label">카테고리</span><span class="col-resizer" data-resize-col="1" title="드래그하여 열 너비 조정 (더블클릭: 자동 정리)" aria-hidden="true"></span></th>
+                <th scope="col" class="th-center"><span class="th-label">상태</span><span class="col-resizer" data-resize-col="2" title="드래그하여 열 너비 조정 (더블클릭: 자동 정리)" aria-hidden="true"></span></th>
+                <th scope="col"><span class="th-label">복구 엔진</span><span class="col-resizer" data-resize-col="3" title="드래그하여 열 너비 조정 (더블클릭: 자동 정리)" aria-hidden="true"></span></th>
+                <th scope="col"><span class="th-label">검증 증거</span><span class="col-resizer" data-resize-col="4" title="드래그하여 열 너비 조정 (더블클릭: 자동 정리)" aria-hidden="true"></span></th>
+                <th scope="col" class="th-center"><span class="th-label">원복/정리</span></th>
+              </tr>
             </thead>
             <tbody id="modalJobItemsTbody"></tbody>
           </table>
         </div>
       </div>
-      <div class="modal-actions">
-        <button type="button" class="btn-success hidden" id="btnJobResume">▶ 중단 지점 이어하기</button>
-        <button type="button" class="btn-secondary hidden" id="btnJobRetryFailed">↻ 실패 항목만 재시도</button>
-        <button type="button" class="btn-secondary" id="btnJobExportCsv">📥 CSV 리포트 저장</button>
-        <button type="button" class="btn-primary" id="btnJobModalOk">닫기</button>
+      <div class="modal-actions modal-actions-job">
+        <span class="modal-resize-hint hide-sm">우하단 모서리·열 경계선 드래그로 크기 조정</span>
+        <div class="modal-actions-buttons">
+          <button type="button" class="btn-success hidden" id="btnJobResume">▶ 중단 지점 이어하기</button>
+          <button type="button" class="btn-secondary hidden" id="btnJobRetryFailed">↻ 실패 항목만 재시도</button>
+          <button type="button" class="btn-secondary" id="btnJobExportCsv">📥 CSV 리포트 저장</button>
+          <button type="button" class="btn-primary" id="btnJobModalOk">닫기</button>
+        </div>
       </div>
+      <div class="modal-resize-handle hide-sm" id="jobModalResizeHandle" title="드래그하여 창 크기 조정" aria-hidden="true"></div>
     </div>
   </div>
 
@@ -543,7 +574,7 @@
   <div class="modal-backdrop hidden" id="modalWhatsNew">
     <div class="modal-sheet">
       <div class="modal-header">
-        <h3>🚀 새로운 업데이트 <span class="ver-pill" id="whatsNewVerBadge">v2.5.0</span></h3>
+        <h3>🚀 새로운 업데이트 <span class="ver-pill" id="whatsNewVerBadge">v2.5.1</span></h3>
         <button type="button" class="btn-close-modal" id="btnCloseWhatsNew">✕</button>
       </div>
       <div class="modal-body" id="whatsNewBody"></div>
@@ -578,6 +609,6 @@
   </div>
 
   <div class="toast-container" id="toastContainer"></div>
-  <script src="/static/app.js?v=2.5.0"></script>
+  <script src="/static/app.js?v=2.5.1"></script>
 </body>
 </html>

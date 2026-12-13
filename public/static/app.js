@@ -1,5 +1,5 @@
 /* ==========================================================================
-   NSM Recovery Hub v2.5.0 — Strict CSP Frontend Controller
+   NSM Recovery Hub v2.5.1 — Strict CSP Frontend Controller
    ========================================================================== */
 (() => {
   'use strict';
@@ -45,7 +45,7 @@
     return `${(n / Math.pow(1024, idx)).toFixed(idx >= 2 ? 2 : 0)} ${units[idx]}`;
   }
 
-  const CLIENT_VERSION = document.querySelector('meta[name="app-version"]')?.getAttribute('content') || '2.5.0';
+  const CLIENT_VERSION = document.querySelector('meta[name="app-version"]')?.getAttribute('content') || '2.5.1';
   const PAGE_SIZE = 100;
   const $ = (id) => document.getElementById(id);
 
@@ -75,6 +75,11 @@
     gdriveFolderStack: [],
     activeModalJobId: null,
     activeModalStatus: 'all',
+    activeModalJob: null,
+    activeModalItems: [],
+    activeModalSearch: '',
+    jobModalMaximized: localStorage.getItem('nsm_job_modal_max') === '1',
+    jobModalCustomCols: null,
     lastActiveJobId: null,
     lastActiveJobStatus: null,
     currentActiveJobId: null,
@@ -914,10 +919,208 @@
     }).join('');
   }
 
+  function formatVerifyDetailHtml(rawText) {
+    const raw = String(rawText || '-').trim();
+    if (!raw || raw === '-') return '<span class="muted-text">-</span>';
+    const parts = raw.split(/\s*\|\s*/).map((s) => s.trim()).filter(Boolean);
+    if (parts.length <= 1) {
+      return `<div class="verify-main">${escapeHtml(raw)}</div>`;
+    }
+    const mainParts = [];
+    const metaParts = [];
+    parts.forEach((p, idx) => {
+      if (idx === 0) {
+        mainParts.push(p);
+      } else if (/^(Drive ID|MD5|SHA|Size|Path|ID)=/i.test(p) || p.length > 26) {
+        metaParts.push(p);
+      } else {
+        mainParts.push(p);
+      }
+    });
+    const mainHtml = `<div class="verify-main">${escapeHtml(mainParts.join(' · '))}</div>`;
+    const metaHtml = metaParts.length
+      ? `<div class="verify-meta-row">${metaParts.map((m) => `<span class="verify-meta-chip">${escapeHtml(m)}</span>`).join('')}</div>`
+      : '';
+    return mainHtml + metaHtml;
+  }
+
+  function applyJobDetailColWidths(widthsPct) {
+    const cols = document.querySelectorAll('#jobDetailColgroup col');
+    if (cols.length !== 6 || !Array.isArray(widthsPct) || widthsPct.length !== 6) return;
+    const sum = widthsPct.reduce((a, b) => a + b, 0) || 100;
+    cols.forEach((col, idx) => {
+      col.style.width = `${((widthsPct[idx] / sum) * 100).toFixed(2)}%`;
+    });
+  }
+
+  function autoFitJobDetailColumns(items, forceReset = false) {
+    if (forceReset) state.jobModalCustomCols = null;
+    if (state.jobModalCustomCols && !forceReset) {
+      applyJobDetailColWidths(state.jobModalCustomCols);
+      return;
+    }
+    const list = Array.isArray(items) ? items : [];
+    const p90Len = (arr, fallback) => {
+      if (!arr.length) return fallback;
+      const sorted = arr.slice().sort((a, b) => a - b);
+      return sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * 0.9))];
+    };
+
+    const fileLens = list.map((it) => String(it.orig_name || '').length);
+    const catLens = list.map((it) => String(it.category || '').length);
+    const statusLens = list.map((it) => String(it.status || '').length);
+    const methodLens = list.map((it) => String(it.method || '-').length);
+    const verifyLens = list.map((it) => {
+      const firstSeg = String(it.verify_detail || it.error || '-').split('|')[0].trim();
+      return Math.min(120, firstSeg.length + (String(it.verify_detail || '').includes('|') ? 16 : 0));
+    });
+
+    const tableWrap = $('jobDetailTableWrap');
+    const wrapW = Math.max(760, (tableWrap && tableWrap.clientWidth) ? tableWrap.clientWidth : 1120);
+
+    // Compact fixed-purpose columns (category, status, promote/clean) scaled cleanly to container width
+    const catPct = Math.min(10, Math.max(6.5, ((Math.max(6, p90Len(catLens, 6)) * 8 + 34) / wrapW) * 100));
+    const statusPct = Math.min(9.5, Math.max(6.2, ((Math.max(5, p90Len(statusLens, 6)) * 8 + 38) / wrapW) * 100));
+    const actionPct = Math.min(12.5, Math.max(8.5, (108 / wrapW) * 100));
+
+    const flexPool = Math.max(66, 100 - catPct - statusPct - actionPct);
+    const wFile = Math.min(54, Math.max(20, p90Len(fileLens, 30)));
+    const wMethod = Math.min(36, Math.max(14, p90Len(methodLens, 22) * 0.85));
+    const wVerify = Math.min(68, Math.max(24, p90Len(verifyLens, 46) * 0.9));
+    const wSum = wFile + wMethod + wVerify;
+
+    let filePct = (wFile / wSum) * flexPool;
+    let methodPct = (wMethod / wSum) * flexPool;
+    let verifyPct = (wVerify / wSum) * flexPool;
+
+    // Clamp flexible columns so filename is never squished and method never wastes blank space
+    filePct = Math.min(38, Math.max(22, filePct));
+    methodPct = Math.min(25, Math.max(14, methodPct));
+    verifyPct = Math.max(24, flexPool - filePct - methodPct);
+    const total = filePct + catPct + statusPct + methodPct + verifyPct + actionPct;
+    const normalized = [filePct, catPct, statusPct, methodPct, verifyPct, actionPct].map((v) => (v / total) * 100);
+    applyJobDetailColWidths(normalized);
+  }
+
+  function updateJobModalSizeControls() {
+    const sheet = $('modalJobSheet');
+    const sizeBtn = $('btnJobModalSize');
+    const resetBtn = $('btnJobModalResetSize');
+    if (!sheet) return;
+    const isMax = sheet.classList.contains('is-maximized');
+    const hasCustom = Boolean(sheet.style.width || sheet.style.height);
+    if (sizeBtn) {
+      sizeBtn.textContent = isMax ? '🗗 보통 크기' : '⛶ 최대화';
+      sizeBtn.title = isMax ? '보통 창 크기로 되돌리기' : '화면에 맞춰 최대화';
+    }
+    if (resetBtn) {
+      resetBtn.classList.toggle('hidden', !hasCustom && !isMax);
+    }
+  }
+
+  function restoreJobModalSize() {
+    const sheet = $('modalJobSheet');
+    if (!sheet) return;
+    if (window.innerWidth <= 768) {
+      sheet.classList.remove('is-maximized');
+      sheet.style.width = '';
+      sheet.style.height = '';
+      updateJobModalSizeControls();
+      return;
+    }
+    sheet.classList.toggle('is-maximized', state.jobModalMaximized);
+    if (!state.jobModalMaximized) {
+      try {
+        const saved = JSON.parse(localStorage.getItem('nsm_job_modal_size') || 'null');
+        if (saved && saved.w && saved.h) {
+          const maxW = Math.floor(window.innerWidth * 0.96);
+          const maxH = Math.floor(window.innerHeight * 0.94);
+          const w = Math.min(maxW, Math.max(560, Number(saved.w)));
+          const h = Math.min(maxH, Math.max(420, Number(saved.h)));
+          sheet.style.width = `${w}px`;
+          sheet.style.height = `${h}px`;
+        }
+      } catch {
+        // Ignore malformed localStorage entry
+      }
+    }
+    updateJobModalSizeControls();
+  }
+
+  function toggleJobModalMaximize() {
+    const sheet = $('modalJobSheet');
+    if (!sheet || window.innerWidth <= 768) return;
+    state.jobModalMaximized = !sheet.classList.contains('is-maximized');
+    sheet.classList.toggle('is-maximized', state.jobModalMaximized);
+    localStorage.setItem('nsm_job_modal_max', state.jobModalMaximized ? '1' : '0');
+    updateJobModalSizeControls();
+    requestAnimationFrame(() => autoFitJobDetailColumns(getFilteredJobDetailItems()));
+  }
+
+  function resetJobModalSize() {
+    const sheet = $('modalJobSheet');
+    if (!sheet) return;
+    state.jobModalMaximized = false;
+    state.jobModalCustomCols = null;
+    sheet.classList.remove('is-maximized');
+    sheet.style.width = '';
+    sheet.style.height = '';
+    localStorage.removeItem('nsm_job_modal_size');
+    localStorage.setItem('nsm_job_modal_max', '0');
+    updateJobModalSizeControls();
+    requestAnimationFrame(() => autoFitJobDetailColumns(getFilteredJobDetailItems(), true));
+    showToast('↺ 작업 상세 창 크기와 열 간격을 기본값으로 복원했습니다.');
+  }
+
+  function getFilteredJobDetailItems() {
+    const q = (state.activeModalSearch || '').trim().toLowerCase();
+    const list = state.activeModalItems || [];
+    if (!q) return list;
+    return list.filter((it) => {
+      const hay = `${it.orig_name || ''} ${it.category || ''} ${it.status || ''} ${it.method || ''} ${it.verify_detail || ''} ${it.error || ''}`.toLowerCase();
+      return hay.includes(q);
+    });
+  }
+
+  function renderJobDetailRows() {
+    const j = state.activeModalJob;
+    const filtered = getFilteredJobDetailItems();
+    if (j) {
+      const remCnt = Number(j.remaining_count || 0);
+      const remTxt = remCnt > 0 ? ` · 미처리 ${remCnt}건` : '';
+      const totalLoaded = (state.activeModalItems || []).length;
+      const shownTxt = state.activeModalSearch
+        ? `검색 ${filtered.length}/${totalLoaded}건`
+        : `표시 ${totalLoaded}건`;
+      $('modalJobSummary').textContent = `대상: ${j.target} | 방식: ${j.mode} (${j.cleanup_mode}) | 성공 ${j.ok_items} · 원본복귀 ${j.promoted_items} · 불가 ${j.unrecoverable_items} · 실패 ${j.fail_items}${remTxt} (${shownTxt})`;
+    }
+    const rows = filtered.map((it) => {
+      const promoteTxt = it.promoted ? '✅ 원복' : '—';
+      const cleanTxt = it.cleaned ? '🗑️ 정리' : '—';
+      return `<tr>
+        <th scope="row" class="job-col-file" title="${escapeHtml(it.orig_name)}">${escapeHtml(it.orig_name)}</th>
+        <td class="job-col-cat"><span class="cat-pill">${escapeHtml(it.category || '-')}</span></td>
+        <td class="job-col-status"><span class="status-badge status-${escapeHtml(it.status)}">${escapeHtml(it.status)}</span></td>
+        <td class="job-col-method"><code class="job-method-code">${escapeHtml(it.method || '-')}</code></td>
+        <td class="job-col-verify">${formatVerifyDetailHtml(it.verify_detail || it.error || '-')}</td>
+        <td class="job-col-action"><div class="action-pair"><span>${promoteTxt}</span><span>${cleanTxt}</span></div></td>
+      </tr>`;
+    }).join('');
+    $('modalJobItemsTbody').innerHTML = rows || '<tr><td colspan="6" class="empty-cell">해당 조건의 항목 기록 없음</td></tr>';
+    requestAnimationFrame(() => autoFitJobDetailColumns(filtered));
+  }
+
   async function openJobDetail(jobId, filterStatus = 'all') {
     try {
+      const isNewJob = state.activeModalJobId !== jobId;
       state.activeModalJobId = jobId;
       state.activeModalStatus = filterStatus || 'all';
+      if (isNewJob) {
+        state.activeModalSearch = '';
+        state.jobModalCustomCols = null;
+        const searchEl = $('modalJobSearch');
+        if (searchEl) searchEl.value = '';
+      }
       document.querySelectorAll('#modalJobStatusPills .pill-btn').forEach((b) => {
         b.classList.toggle('active', b.dataset.jobStatus === state.activeModalStatus);
       });
@@ -926,10 +1129,10 @@
         : '?limit=1000';
       const res = await apiFetch(`/api/jobs/${encodeURIComponent(jobId)}${qs}`);
       const j = res.job;
+      state.activeModalJob = j;
+      state.activeModalItems = j.items || [];
       $('modalJobTitle').textContent = `작업 상세: ${j.id}`;
       const remCnt = Number(j.remaining_count || 0);
-      const remTxt = remCnt > 0 ? ` · 미처리 ${remCnt}건` : '';
-      $('modalJobSummary').textContent = `대상: ${j.target} | 방식: ${j.mode} (${j.cleanup_mode}) | 성공 ${j.ok_items} · 원본복귀 ${j.promoted_items} · 불가 ${j.unrecoverable_items} · 실패 ${j.fail_items}${remTxt} (표시 ${(j.items || []).length}건)`;
       const resumeBtn = $('btnJobResume');
       if (resumeBtn) {
         const showResume = (j.status === 'cancelled' || j.status === 'failed') && remCnt > 0;
@@ -937,16 +1140,9 @@
         resumeBtn.textContent = `▶ 중단 지점 이어하기 (${remCnt}건)`;
       }
       $('btnJobRetryFailed')?.classList.toggle('hidden', Number(j.fail_items || 0) <= 0);
-      const rows = (j.items || []).map((it) => `<tr>
-        <td class="mono-cell">${escapeHtml(it.orig_name)}</td>
-        <td>${escapeHtml(it.category)}</td>
-        <td><span class="status-badge status-${escapeHtml(it.status)}">${escapeHtml(it.status)}</span></td>
-        <td><code>${escapeHtml(it.method || '-')}</code></td>
-        <td class="muted-text">${escapeHtml(it.verify_detail || it.error || '-')}</td>
-        <td>${it.promoted ? '✅ 원복' : '-'} / ${it.cleaned ? '🗑️ 정리' : '-'}</td>
-      </tr>`).join('');
-      $('modalJobItemsTbody').innerHTML = rows || '<tr><td colspan="6" class="empty-cell">해당 조건의 항목 기록 없음</td></tr>';
       $('modalJobDetail')?.classList.remove('hidden');
+      restoreJobModalSize();
+      renderJobDetailRows();
     } catch (e) {
       showToast(`❌ 상세 조회 실패: ${e.message}`);
     }
@@ -1118,6 +1314,133 @@
     });
     $('btnCloseJobModal')?.addEventListener('click', () => $('modalJobDetail')?.classList.add('hidden'));
     $('btnJobModalOk')?.addEventListener('click', () => $('modalJobDetail')?.classList.add('hidden'));
+    $('btnJobModalSize')?.addEventListener('click', toggleJobModalMaximize);
+    $('btnJobModalResetSize')?.addEventListener('click', resetJobModalSize);
+    $('btnJobAutoFit')?.addEventListener('click', () => {
+      autoFitJobDetailColumns(getFilteredJobDetailItems(), true);
+      showToast('📐 현재 항목 길이에 맞춰 열 간격을 자동 정리했습니다.');
+    });
+    $('modalJobHeader')?.addEventListener('dblclick', (e) => {
+      if (e.target.closest('button')) return;
+      toggleJobModalMaximize();
+    });
+    $('modalJobSearch')?.addEventListener('input', (e) => {
+      state.activeModalSearch = e.target.value || '';
+      renderJobDetailRows();
+    });
+    // Light-dismiss job modal only when both press and release occur on backdrop (prevents drag-resize accidental close)
+    (() => {
+      const bd = $('modalJobDetail');
+      if (!bd) return;
+      let pressedBackdrop = false;
+      bd.addEventListener('pointerdown', (e) => { pressedBackdrop = e.target === bd; });
+      bd.addEventListener('pointerup', (e) => {
+        if (pressedBackdrop && e.target === bd) bd.classList.add('hidden');
+        pressedBackdrop = false;
+      });
+    })();
+    // Bottom-right corner pointer drag resize for job detail modal
+    (() => {
+      const handle = $('jobModalResizeHandle');
+      const sheet = $('modalJobSheet');
+      if (!handle || !sheet) return;
+      handle.addEventListener('pointerdown', (e) => {
+        if (window.innerWidth <= 768) return;
+        e.preventDefault();
+        const rect = sheet.getBoundingClientRect();
+        const startX = e.clientX;
+        const startY = e.clientY;
+        const startW = rect.width;
+        const startH = rect.height;
+        state.jobModalMaximized = false;
+        sheet.classList.remove('is-maximized');
+        sheet.classList.add('is-resizing');
+        localStorage.setItem('nsm_job_modal_max', '0');
+        handle.setPointerCapture?.(e.pointerId);
+
+        const onMove = (ev) => {
+          const maxW = Math.floor(window.innerWidth * 0.96);
+          const maxH = Math.floor(window.innerHeight * 0.94);
+          // Modal is flex-centered, so dragging corner expands smoothly around center (* 2 delta feels 1:1 at handle)
+          const nextW = Math.min(maxW, Math.max(560, Math.round(startW + (ev.clientX - startX) * 2)));
+          const nextH = Math.min(maxH, Math.max(420, Math.round(startH + (ev.clientY - startY) * 2)));
+          sheet.style.width = `${nextW}px`;
+          sheet.style.height = `${nextH}px`;
+        };
+        const onUp = () => {
+          sheet.classList.remove('is-resizing');
+          window.removeEventListener('pointermove', onMove);
+          window.removeEventListener('pointerup', onUp);
+          window.removeEventListener('pointercancel', onUp);
+          const finalRect = sheet.getBoundingClientRect();
+          localStorage.setItem('nsm_job_modal_size', JSON.stringify({
+            w: Math.round(finalRect.width),
+            h: Math.round(finalRect.height),
+          }));
+          updateJobModalSizeControls();
+          autoFitJobDetailColumns(getFilteredJobDetailItems());
+        };
+        window.addEventListener('pointermove', onMove);
+        window.addEventListener('pointerup', onUp);
+        window.addEventListener('pointercancel', onUp);
+      });
+    })();
+    // Column boundary pointer drag resize inside job detail table
+    (() => {
+      const table = $('jobDetailTable');
+      if (!table) return;
+      table.addEventListener('dblclick', (e) => {
+        if (!e.target.closest('.col-resizer')) return;
+        autoFitJobDetailColumns(getFilteredJobDetailItems(), true);
+        showToast('📐 열 간격을 자동 정리했습니다.');
+      });
+      table.addEventListener('pointerdown', (e) => {
+        const resizer = e.target.closest('.col-resizer');
+        if (!resizer || window.innerWidth <= 768) return;
+        e.preventDefault();
+        const colIdx = Number(resizer.dataset.resizeCol);
+        const cols = Array.from(document.querySelectorAll('#jobDetailColgroup col'));
+        const ths = Array.from(table.querySelectorAll('thead th'));
+        if (colIdx < 0 || colIdx >= cols.length - 1) return;
+        const tableW = table.getBoundingClientRect().width || 1000;
+        const startWidthsPct = ths.map((th) => (th.getBoundingClientRect().width / tableW) * 100);
+        const startX = e.clientX;
+        const sheet = $('modalJobSheet');
+        resizer.classList.add('active');
+        sheet?.classList.add('is-resizing');
+
+        const minPct = [14, 5.5, 5.5, 10, 14, 7];
+        const onMove = (ev) => {
+          const deltaPct = ((ev.clientX - startX) / tableW) * 100;
+          const pairSum = startWidthsPct[colIdx] + startWidthsPct[colIdx + 1];
+          const minA = minPct[colIdx] || 6;
+          const minB = minPct[colIdx + 1] || 6;
+          const nextA = Math.min(pairSum - minB, Math.max(minA, startWidthsPct[colIdx] + deltaPct));
+          const nextB = pairSum - nextA;
+          const updated = startWidthsPct.slice();
+          updated[colIdx] = nextA;
+          updated[colIdx + 1] = nextB;
+          state.jobModalCustomCols = updated;
+          applyJobDetailColWidths(updated);
+        };
+        const onUp = () => {
+          resizer.classList.remove('active');
+          sheet?.classList.remove('is-resizing');
+          window.removeEventListener('pointermove', onMove);
+          window.removeEventListener('pointerup', onUp);
+          window.removeEventListener('pointercancel', onUp);
+        };
+        window.addEventListener('pointermove', onMove);
+        window.addEventListener('pointerup', onUp);
+        window.addEventListener('pointercancel', onUp);
+      });
+    })();
+    window.addEventListener('resize', () => {
+      if ($('modalJobDetail') && !$('modalJobDetail').classList.contains('hidden')) {
+        restoreJobModalSize();
+        autoFitJobDetailColumns(getFilteredJobDetailItems());
+      }
+    });
     $('btnJobExportCsv')?.addEventListener('click', () => downloadJobCsv(state.activeModalJobId));
     $('btnJobRetryFailed')?.addEventListener('click', () => retryJobFailed(state.activeModalJobId));
     $('btnJobResume')?.addEventListener('click', () => resumeJobById(state.activeModalJobId));

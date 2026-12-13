@@ -1,25 +1,25 @@
 {
-  "version": "2.5.0",
-  "build": "20261212-01",
-  "released_at": "2026-12-12 08:00 KST",
+  "version": "2.5.1",
+  "build": "20261213-01",
+  "released_at": "2026-12-13 11:30 KST",
   "name": "NSM 랜섬웨어 자동 복구 허브 (NSM Recovery Hub)",
-  "title": "NSM Recovery Hub v2.5.0 — 복원 즉시 중지·이어하기 & 10트랙 전 포맷(ISO·DMG·닌텐도·APK·PDF·문서·미디어) 대폭 고도화",
-  "releaseNotes": "복원 실행 중 어디서든 즉시 중지(프로세스 그룹 0.2초 선점 종료·임시파일 정리) 및 중단 지점 이어하기를 도입하고, 최근 작업 로그·실파일 포렌식에서 도출된 10개 트랙(Google Drive 조기 절단 자동 이어받기, UDF ISO/macOS DMG, 닌텐도 Switch XCI→NSP/NSP 재조립, 안드로이드 APK Binary AXML 매니페스트 역합성·XAPK 번들, PDF 6대 버그·오피스·EPUB·RTF·TIFF, ALZip EGG·Data Descriptor ZIP, Headerless MP4·MKV 자매 CodecPrivate/7.1ch AAC, M4A Faststart, 푸터 누락 .nsm 자동 추론)을 전면 고도화했습니다.",
+  "title": "NSM Recovery Hub v2.5.1 — 작업 상세 창 크기 조정(최대화·드래그) 및 열 간격 자동 정리",
+  "releaseNotes": "작업 상세 모달의 기본 창 폭을 데스크톱 뷰포트에 맞게 대폭 확대하고, 최대화/보통 전환·우하단 모서리 드래그 리사이즈(크기 기억)·열 경계선 드래그·데이터 길이 기반 열 간격 자동 정리(Auto-Fit)·검증 증거 메타 칩 포맷팅·모달 내 실시간 검색 필터 및 좁은 창/모바일 자동 카드 전환을 반영했습니다.",
   "features": [
     {
-      "icon": "⏹️",
-      "title": "복원 즉시 중지(4대 UI 버튼 + 0.2초 선점 종료) & 중단 지점 이어하기",
-      "desc": "상단 Hero 카드·접힌 요약바·NAS/GDrive 실행 카드·작업 큐 전체 중지에서 즉시 복원을 중단할 수 있으며, 하위 ffmpeg/7z/xorriso 프로세스 그룹을 즉시 정리하고 미처리 잔여 파일은 [▶ 이어하기]로 재개합니다."
+      "icon": "📐",
+      "title": "각 항목 열 간격 자동 정리(Auto-Fit) & 열 경계선 드래그 리사이즈",
+      "desc": "파일명·복구 엔진·검증 증거 길이를 분석해 6개 열 비율을 자동 최적화하고, 검증 증거의 Drive ID/MD5 메타를 깔끔한 칩으로 분리 표시하며, 열 경계선 드래그와 [📐 간격 정리] 버튼을 제공합니다."
     },
     {
-      "icon": "💿",
-      "title": "ISO·IMG·macOS DMG, 닌텐도 Switch(XCI/NSP), 안드로이드 APK·XAPK 복구 고도화",
-      "desc": "UDF VRS 합성·7z -tiso 검증 수정·DMG koly/blkx 복구, XCI→NSP SHA-256 무손실 변환·NSP .cnmt.xml 재조립, APK Binary AXML 매니페스트 역합성+v1/v2 재서명 및 XAPK 번들 복구를 지원합니다."
+      "icon": "⛶",
+      "title": "작업 상세 창 크기 자유 조정(최대화·우하단 드래그·크기 기억)",
+      "desc": "기본 창 폭을 1240px(94vw)로 확대하고, 상단 최대화 토글(헤더 더블클릭 지원)·우하단 모서리 드래그 크기 조정(localStorage 기억)·초기화 버튼을 추가했습니다."
     },
     {
-      "icon": "📄",
-      "title": "문서 전 종(PDF 6대 버그·XLSM/XLSB/ODF/OLE2·EPUB·RTF·TIFF) & EGG·ZIP·미디어 고도화",
-      "desc": "Google Drive 조기 절단 자동 이어받기, PDF 스트림 인지 스캐너·NullObject 방어·이미지 XObject 카빙, ALZip EGG→ZIP, Data Descriptor ZIP, Headerless MP4 NAL 카빙, MKV 자매 CodecPrivate 수정·7.1ch AAC, M4A Faststart 및 푸터 누락 .nsm 자동 추론을 탑재했습니다."
+      "icon": "🔍",
+      "title": "스티키 테이블 헤더·모달 내 검색 필터 & 모바일 자동 카드 전환",
+      "desc": "스크롤 시 헤더를 상단 고정하고 파일명·엔진·증거 즉시 필터링을 지원하며, 창이 680px 미만으로 좁아지거나 모바일에서는 세로 카드 레이아웃으로 자동 전환됩니다."
     }
   ]
 }
